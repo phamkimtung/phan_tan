@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="vi">
+
+<head>
+    <meta charset="utf-8">
+    <title>Bảng điều khiển</title>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 900px;
+            margin: 40px auto;
+            padding: 0 20px;
+        }
+
+        h1 {
+            font-size: 22px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 12px;
+        }
+
+        th,
+        td {
+            border: 1px solid #ddd;
+            padding: 8px;
+            text-align: left;
+            font-size: 14px;
+        }
+
+        th {
+            background: #f3f4f6;
+        }
+
+        button {
+            padding: 8px 14px;
+            background: #dc2626;
+            color: #fff;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .info {
+            background: #f0f9ff;
+            padding: 12px;
+            border-radius: 6px;
+            margin-bottom: 16px;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Xin chào, <span id="who"></span></h1>
+    <button id="logout">Đăng xuất</button>
+
+    <h2 style="font-size:18px;margin-top:24px;">Thông tin tài khoản của bạn</h2>
+    <div class="info" id="me"></div>
+
+    <div id="adminBox" style="display:none;">
+        <h2 style="font-size:18px;margin-top:24px;">Toàn bộ bảng <code>tai_khoan</code> (ADMIN)</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>ma_tk</th>
+                    <th>username</th>
+                    <th>ma_sv</th>
+                    <th>vai_tro</th>
+                    <th>trang_thai</th>
+                    <th>last_login</th>
+                    <th>created_at</th>
+                </tr>
+            </thead>
+            <tbody id="tbody"></tbody>
+        </table>
+    </div>
+
+    <script>
+        function fmt(v) { return v ? new Date(v).toLocaleString('vi-VN') : '—'; }
+
+        (async () => {
+            const res = await fetch('/api/me');
+            if (!res.ok) return window.location.href = '/login.html';
+            const me = await res.json();
+            document.getElementById('who').textContent = me.username;
+
+            document.getElementById('me').innerHTML = `
+        <b>ma_tk:</b> ${me.ma_tk}<br>
+        <b>username:</b> ${me.username}<br>
+        <b>ma_sv:</b> ${me.ma_sv || '—'}<br>
+        <b>vai_tro:</b> ${me.vai_tro}<br>
+        <b>trang_thai:</b> ${me.trang_thai}<br>
+        <b>last_login:</b> ${fmt(me.last_login)}<br>
+        <b>created_at:</b> ${fmt(me.created_at)}
+      `;
+
+            if (me.vai_tro === 'ADMIN') {
+                document.getElementById('adminBox').style.display = 'block';
+                const res2 = await fetch('/api/accounts');
+                const list = await res2.json();
+                document.getElementById('tbody').innerHTML = list.map(r => `
+          <tr>
+            <td>${r.ma_tk}</td><td>${r.username}</td><td>${r.ma_sv || '—'}</td>
+            <td>${r.vai_tro}</td><td>${r.trang_thai}</td>
+            <td>${fmt(r.last_login)}</td><td>${fmt(r.created_at)}</td>
+          </tr>`).join('');
+            }
+        })();
+
+        document.getElementById('logout').onclick = async () => {
+            await fetch('/api/logout', { method: 'POST' });
+            window.location.href = '/login.html';
+        };
+    </script>
+</body>
+
+</html>

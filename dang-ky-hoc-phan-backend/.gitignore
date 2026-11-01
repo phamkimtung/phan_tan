@@ -1,0 +1,32 @@
+# ===== NODE.JS =====
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+
+# ===== PYTHON =====
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+env/
+.venv/
+
+# ===== MÔI TRƯỜNG & BẢO MẬT (RẤT QUAN TRỌNG) =====
+# Chặn file chứa mật khẩu DB, Kafka
+.env
+.env.local
+.env.*.local
+
+# Chứng chỉ SSL (nếu không muốn public)
+ca.pem
+
+# ===== HỆ ĐIỀU HÀNH & IDE =====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# ===== LOGS =====
+*.log
