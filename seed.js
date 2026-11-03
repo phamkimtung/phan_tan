@@ -1,5 +1,29 @@
 // seed.js
-require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
+
+// Tự động tìm nạp node_modules từ auth-service
+const candidateModules = [
+    path.join(__dirname, 'node_modules'),
+    path.join(__dirname, '../../services/auth-service/node_modules'),
+    path.join(__dirname, '../../node_modules'),
+];
+for (const p of candidateModules) {
+    if (fs.existsSync(p)) module.paths.push(p);
+}
+
+const envCandidates = [
+    path.join(__dirname, '.env'),
+    path.join(__dirname, '../../.env'),
+    path.join(__dirname, '../../services/auth-service/.env'),
+];
+for (const envPath of envCandidates) {
+    if (fs.existsSync(envPath)) {
+        require('dotenv').config({ path: envPath });
+        break;
+    }
+}
+
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 

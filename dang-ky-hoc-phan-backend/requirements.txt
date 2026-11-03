@@ -1,8 +1,0 @@
-fastapi
-uvicorn
-psycopg2-binary
-kafka-python
-python-dotenv
-passlib[bcrypt]
-python-jose[cryptography]
-python-multipart
