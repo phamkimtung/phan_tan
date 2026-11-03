@@ -1,25 +1,15 @@
-// server.js
-const fs = require('fs');
+// server.js — Auth Service & API Gateway
 const path = require('path');
 const dotenv = require('dotenv');
 
-// ====== TẢI BIẾN MÔI TRƯỜNG (.env) ======
-const envCandidates = [
-    path.join(__dirname, '.env'),
-    path.join(__dirname, '../../.env'),
-    path.join(__dirname, '../.env'),
-];
-for (const envPath of envCandidates) {
-    if (fs.existsSync(envPath)) {
-        dotenv.config({ path: envPath });
-        break;
-    }
-}
+// ====== TẢI BIẾN MÔI TRƯỜNG TỪ FILE .env GỐC (pha_tan/.env) ======
+dotenv.config({ path: path.join(__dirname, '../.env') });
 
 if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = 'phan_tan_default_session_secret_2026';
 }
 
+const fs = require('fs');
 const express = require('express');
 const session = require('express-session');
 const { pools } = require('./config/db');
@@ -35,9 +25,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Phục vụ thư mục static frontend (frontend/)
-const publicPath = fs.existsSync(path.join(__dirname, '../../frontend'))
-    ? path.join(__dirname, '../../frontend')
-    : path.join(__dirname, '../frontend');
+const publicPath = path.join(__dirname, '../frontend');
 app.use(express.static(publicPath));
 
 // Session cookie
@@ -124,9 +112,9 @@ app.get('/api/health', async (req, res) => {
 });
 
 // ====== KHỞI CHẠY SERVER ======
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.AUTH_SERVICE_PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`🚀 Server đang chạy tại: http://localhost:${PORT}`);
+    console.log(`🚀 Auth Service đang chạy tại: http://localhost:${PORT}`);
     console.log(`📁 Static files từ: ${publicPath}`);
     console.log(`🔗 Shared DB: ${process.env.SHARED_DB_URL ? process.env.SHARED_DB_URL.split('@')[1]?.split('/')[0] : 'chưa cấu hình'}`);
 });

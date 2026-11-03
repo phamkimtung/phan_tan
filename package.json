@@ -3,12 +3,12 @@
   "version": "2.0.0",
   "description": "Hệ thống Đăng Ký Học Phần Phân Tán (Microservices Architecture)",
   "scripts": {
-    "start:auth": "node services/auth-service/server.js",
-    "start:reg": "node services/registration-service/server.js",
-    "dev:auth": "node --watch services/auth-service/server.js",
-    "dev:reg": "node --watch services/registration-service/server.js",
-    "seed": "node shared/scripts/seed.js",
-    "init:reg-db": "node services/registration-service/init-db.js"
+    "start:auth": "node auth-service/server.js",
+    "start:reg": "node registration-service/server.js",
+    "dev:auth": "node --watch auth-service/server.js",
+    "dev:reg": "node --watch registration-service/server.js",
+    "seed": "node seed.js",
+    "init:reg-db": "node registration-service/init-db.js"
   },
   "keywords": [
     "microservices",
