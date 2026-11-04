@@ -11,17 +11,33 @@ for (const p of candidateModules) {
 }
 
 const { Pool } = require('pg');
-
 const pgOpts = { ssl: { rejectUnauthorized: false } };
 
+// Mỗi tiến trình node đại diện ĐÚNG 1 khoa (CNTT | KT | CK)
+const NODE_NAME = (process.env.NODE_NAME || 'CNTT').toUpperCase();
+
+// Pool "chính" — chính là pool của node hiện tại. Controller dùng cái này.
+const nodeUrlVar = `NODE_${NODE_NAME}_URL`;
+const nodeConnectionString = process.env[nodeUrlVar];
+if (!nodeConnectionString) {
+    console.error(`❌ Thiếu ${nodeUrlVar} trong .env (NODE_NAME=${NODE_NAME})`);
+}
+const pool = nodeConnectionString
+    ? new Pool({ connectionString: nodeConnectionString, ...pgOpts })
+    : null;
+
+// (Giữ lại các export cũ cho tương thích ngược, không ảnh hưởng)
 const pools = {
-    shared: process.env.SHARED_DB_URL ? new Pool({ connectionString: process.env.SHARED_DB_URL, ...pgOpts }) : null,
-    cntt: process.env.NODE_CNTT_URL ? new Pool({ connectionString: process.env.NODE_CNTT_URL, ...pgOpts }) : null,
-    kt: process.env.NODE_KT_URL ? new Pool({ connectionString: process.env.NODE_KT_URL, ...pgOpts }) : null,
-    ck: process.env.NODE_CK_URL ? new Pool({ connectionString: process.env.NODE_CK_URL, ...pgOpts }) : null,
+    shared: process.env.SHARED_DB_URL
+        ? new Pool({ connectionString: process.env.SHARED_DB_URL, ...pgOpts }) : null,
+    cntt: process.env.NODE_CNTT_URL
+        ? new Pool({ connectionString: process.env.NODE_CNTT_URL, ...pgOpts }) : null,
+    kt: process.env.NODE_KT_URL
+        ? new Pool({ connectionString: process.env.NODE_KT_URL, ...pgOpts }) : null,
+    ck: process.env.NODE_CK_URL
+        ? new Pool({ connectionString: process.env.NODE_CK_URL, ...pgOpts }) : null,
 };
 
-// Map mã khoa -> pool node DB tương ứng
 const nodePoolByKhoa = {
     CNTT: pools.cntt || pools.shared,
     KT: pools.kt || pools.shared,
@@ -29,6 +45,8 @@ const nodePoolByKhoa = {
 };
 
 module.exports = {
+    pool,          // ← cái controller cần
+    NODE_NAME,     // ← cái controller cần
     pools,
     nodePoolByKhoa,
 };

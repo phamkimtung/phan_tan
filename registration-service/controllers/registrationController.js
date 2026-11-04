@@ -1,345 +1,279 @@
 // registration-service/controllers/registrationController.js
-const { pools, nodePoolByKhoa } = require('../config/db');
+const crypto = require('crypto');
+const { pool, NODE_NAME } = require('../config/db');
 const { sendKafkaEvent } = require('../config/kafka');
 
-/**
- * Chọn Database Pool phù hợp:
- * Ưu tiên Pool của khoa nếu có, fallback về Shared DB
- */
-function getTargetPool(maKhoa) {
-    if (maKhoa && nodePoolByKhoa[maKhoa.toUpperCase()]) {
-        return nodePoolByKhoa[maKhoa.toUpperCase()];
-    }
-    return pools.shared;
-}
-
-/**
- * 1. Lấy danh sách các đợt đăng ký đang mở
- * GET /api/registration/periods
- */
-async function getRegistrationPeriods(req, res) {
+// ============================================================
+// 1. Lấy danh sách lớp đang mở (cho Aggregator gọi)
+// GET /internal/classes
+// ============================================================
+async function getInternalClasses(req, res) {
     try {
-        const pool = pools.shared;
         const result = await pool.query(`
-            SELECT id, hoc_ky, nam_hoc, thoi_gian_bat_dau, thoi_gian_ket_thuc, trang_thai, ghi_chu
-            FROM dot_dang_ky
-            ORDER BY id DESC
-        `);
-        res.json(result.rows);
-    } catch (err) {
-        console.error('[getRegistrationPeriods]', err);
-        res.status(500).json({ error: 'Lỗi khi lấy thông tin đợt đăng ký.' });
-    }
-}
-
-/**
- * 2. Lấy danh mục môn học mở đăng ký
- * GET /api/registration/courses?ma_khoa=...
- */
-async function getCourses(req, res) {
-    try {
-        const { ma_khoa } = req.query;
-        let query = `
-            SELECT d.ma_mon, d.ten_mon, d.so_tin_chi, d.ma_khoa, d.trang_thai, k.ten_khoa
-            FROM danh_muc_mon_hoc d
-            LEFT JOIN khoa k ON d.ma_khoa = k.ma_khoa
-            WHERE d.trang_thai = 'ACTIVE'
-        `;
-        const params = [];
-        if (ma_khoa) {
-            params.push(ma_khoa.toUpperCase());
-            query += ` AND d.ma_khoa = $1`;
-        }
-        query += ` ORDER BY d.ma_mon ASC`;
-
-        const result = await pools.shared.query(query, params);
-        res.json(result.rows);
-    } catch (err) {
-        console.error('[getCourses]', err);
-        res.status(500).json({ error: 'Lỗi khi tải danh sách môn học.' });
-    }
-}
-
-/**
- * 3. Lấy danh sách các lớp học phần
- * GET /api/registration/classes?ma_mon=...&ma_khoa=...
- */
-async function getClasses(req, res) {
-    try {
-        const { ma_mon, ma_khoa } = req.query;
-        const pool = getTargetPool(ma_khoa);
-
-        let query = `
-            SELECT l.ma_lhp, l.ma_mon, l.ten_lhp, l.ma_khoa, l.giang_vien,
-                   l.thu, l.tiet_bat_dau, l.tiet_ket_thuc, l.phong_hoc,
-                   l.so_luong_toi_da, l.so_luong_hien_tai, l.hoc_ky, l.nam_hoc, l.trang_thai,
-                   (l.so_luong_toi_da - l.so_luong_hien_tai) AS con_lai
+            SELECT
+                l.ma_lop,
+                l.ma_mon,
+                m.ten_mon,
+                m.so_tin_chi,
+                l.ma_khoa,
+                l.ma_gv,
+                g.ho_ten          AS giang_vien,
+                l.hoc_ky,
+                l.nam_hoc,
+                l.si_so_toi_da,
+                l.si_so_da_dang_ky,
+                l.si_so_con_lai,
+                l.phong_hoc,
+                l.trang_thai,
+                COALESCE(
+                    (SELECT json_agg(json_build_object(
+                                'thu', lh.thu,
+                                'tiet_bat_dau', lh.tiet_bat_dau,
+                                'tiet_ket_thuc', lh.tiet_ket_thuc,
+                                'phong_hoc', lh.phong_hoc
+                            ) ORDER BY lh.thu, lh.tiet_bat_dau)
+                     FROM lich_hoc lh WHERE lh.ma_lop = l.ma_lop),
+                    '[]'::json
+                ) AS lich_hoc
             FROM lop_hoc_phan l
-            WHERE l.trang_thai = 'OPEN'
-        `;
-        const params = [];
-        if (ma_mon) {
-            params.push(ma_mon);
-            query += ` AND l.ma_mon = $${params.length}`;
-        }
-        if (ma_khoa) {
-            params.push(ma_khoa.toUpperCase());
-            query += ` AND l.ma_khoa = $${params.length}`;
-        }
-        query += ` ORDER BY l.ma_lhp ASC`;
-
-        const result = await pool.query(query, params);
-        res.json(result.rows);
+            LEFT JOIN mon_hoc   m ON m.ma_mon = l.ma_mon
+            LEFT JOIN giang_vien g ON g.ma_gv = l.ma_gv
+            WHERE l.trang_thai = 'MO'
+            ORDER BY l.ma_lop
+        `);
+        res.json({ node: NODE_NAME, data: result.rows });
     } catch (err) {
-        console.error('[getClasses]', err);
-        res.status(500).json({ error: 'Lỗi khi tải danh sách lớp học phần.' });
+        console.error('[getInternalClasses]', err);
+        res.status(500).json({ error: `Lỗi DB Node ${NODE_NAME}: ${err.message}` });
     }
 }
 
-/**
- * 4. Đăng ký một lớp học phần
- * POST /api/registration/register
- * Body: { ma_lhp: string, ma_sv?: string }
- */
-async function registerCourse(req, res) {
-    const maSv = req.user?.ma_sv || req.body?.ma_sv;
-    const { ma_lhp } = req.body || {};
-
-    if (!maSv) {
-        return res.status(400).json({ error: 'Thiếu mã sinh viên.' });
-    }
-    if (!ma_lhp) {
-        return res.status(400).json({ error: 'Vui lòng chọn lớp học phần cần đăng ký.' });
-    }
-
-    // Dùng pool Shared hoặc Node tương ứng
-    const pool = pools.shared;
-    const client = await pool.connect();
+// ============================================================
+// 2. Lấy các lớp SV đã đăng ký (CONFIRMED) tại node này
+// GET /internal/my-classes?ma_sv=...
+// ============================================================
+async function getInternalMyClasses(req, res) {
+    const maSv = req.headers['x-user-ma-sv'] || req.query.ma_sv;
+    if (!maSv) return res.status(400).json({ error: 'Thiếu mã SV.' });
 
     try {
-        // --- BƯỚC 1: Kiểm tra thông tin lớp học phần ---
-        const lhpRes = await client.query(
-            `SELECT * FROM lop_hoc_phan WHERE ma_lhp = $1`,
-            [ma_lhp]
-        );
-        if (lhpRes.rowCount === 0) {
-            client.release();
-            return res.status(404).json({ error: 'Lớp học phần không tồn tại.' });
-        }
-        const lhp = lhpRes.rows[0];
+        const result = await pool.query(`
+            SELECT
+                dk.id,
+                dk.ma_gd,
+                dk.ma_lop,
+                dk.trang_thai,
+                dk.thoi_gian_dang_ky,
+                l.ma_mon,
+                m.ten_mon,
+                m.so_tin_chi,
+                l.ma_khoa,
+                l.ma_gv,
+                g.ho_ten          AS giang_vien,
+                l.hoc_ky,
+                l.nam_hoc,
+                COALESCE(
+                    (SELECT json_agg(json_build_object(
+                                'thu', lh.thu,
+                                'tiet_bat_dau', lh.tiet_bat_dau,
+                                'tiet_ket_thuc', lh.tiet_ket_thuc,
+                                'phong_hoc', lh.phong_hoc
+                            ) ORDER BY lh.thu, lh.tiet_bat_dau)
+                     FROM lich_hoc lh WHERE lh.ma_lop = l.ma_lop),
+                    '[]'::json
+                ) AS lich_hoc
+            FROM dang_ky_hoc_phan dk
+            JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
+            LEFT JOIN mon_hoc    m ON m.ma_mon = l.ma_mon
+            LEFT JOIN giang_vien g ON g.ma_gv = l.ma_gv
+            WHERE dk.ma_sv = $1 AND dk.trang_thai = 'CONFIRMED'
+            ORDER BY dk.thoi_gian_dang_ky DESC
+        `, [maSv]);
+        res.json({ node: NODE_NAME, data: result.rows });
+    } catch (err) {
+        console.error('[getInternalMyClasses]', err);
+        res.status(500).json({ error: err.message });
+    }
+}
 
-        if (lhp.trang_thai !== 'OPEN') {
-            client.release();
-            return res.status(400).json({ error: 'Lớp học phần này hiện không mở đăng ký.' });
+// ============================================================
+// 3. Giữ slot + ghi đăng ký + outbox (transaction)
+// POST /internal/register  body: { ma_lop }
+// ============================================================
+async function internalRegister(req, res) {
+    const maSv = req.headers['x-user-ma-sv'] || req.body.ma_sv;
+    const { ma_lop } = req.body;
+    const maGd = crypto.randomUUID();
+
+    if (!maSv || !ma_lop) {
+        return res.status(400).json({ error: 'Thiếu mã SV hoặc mã lớp.' });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // Lấy thông tin lớp + kiểm tra tồn tại
+        const infoRes = await client.query(`
+            SELECT ma_mon, hoc_ky, nam_hoc, trang_thai
+            FROM lop_hoc_phan WHERE ma_lop = $1
+        `, [ma_lop]);
+        if (infoRes.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Lớp không tồn tại.' });
+        }
+        const info = infoRes.rows[0];
+
+        // Check đăng ký trùng lớp này
+        const dup = await client.query(`
+            SELECT 1 FROM dang_ky_hoc_phan
+            WHERE ma_sv = $1 AND ma_lop = $2
+              AND trang_thai IN ('PENDING','CONFIRMED')
+        `, [maSv, ma_lop]);
+        if (dup.rowCount > 0) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Bạn đã đăng ký lớp này rồi.' });
         }
 
-        // --- BƯỚC 2: Kiểm tra xem đã đăng ký lớp này chưa ---
-        const checkRegistered = await client.query(
-            `SELECT * FROM dang_ky_hoc_phan WHERE ma_sv = $1 AND ma_lhp = $2 AND trang_thai = 'THANH_CONG'`,
-            [maSv, ma_lhp]
-        );
-        if (checkRegistered.rowCount > 0) {
-            client.release();
-            return res.status(400).json({ error: 'Bạn đã đăng ký lớp học phần này rồi.' });
-        }
-
-        // --- BƯỚC 3: Kiểm tra xem đã đăng ký môn học này ở lớp khác chưa ---
-        const checkSameSubject = await client.query(
-            `SELECT * FROM dang_ky_hoc_phan WHERE ma_sv = $1 AND ma_mon = $2 AND trang_thai = 'THANH_CONG'`,
-            [maSv, lhp.ma_mon]
-        );
-        if (checkSameSubject.rowCount > 0) {
-            client.release();
+        // Check đăng ký trùng môn (cùng node)
+        const dupMon = await client.query(`
+            SELECT dk.ma_lop FROM dang_ky_hoc_phan dk
+            JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
+            WHERE dk.ma_sv = $1 AND l.ma_mon = $2
+              AND dk.trang_thai IN ('PENDING','CONFIRMED')
+        `, [maSv, info.ma_mon]);
+        if (dupMon.rowCount > 0) {
+            await client.query('ROLLBACK');
             return res.status(400).json({
-                error: `Bạn đã đăng ký môn này ở lớp khác (${checkSameSubject.rows[0].ma_lhp}). Vui lòng hủy lớp cũ trước khi đăng ký lớp mới.`
+                error: `Bạn đã đăng ký môn ${info.ma_mon} ở lớp ${dupMon.rows[0].ma_lop}. Hãy hủy lớp cũ trước.`
             });
         }
 
-        // --- BƯỚC 4: Kiểm tra trùng lịch học ---
-        const mySchedule = await client.query(`
-            SELECT l.ma_lhp, l.ten_lhp, l.thu, l.tiet_bat_dau, l.tiet_ket_thuc
-            FROM dang_ky_hoc_phan dk
-            JOIN lop_hoc_phan l ON dk.ma_lhp = l.ma_lhp
-            WHERE dk.ma_sv = $1 AND dk.trang_thai = 'THANH_CONG'
-        `, [maSv]);
-
-        for (const existing of mySchedule.rows) {
-            if (existing.thu === lhp.thu) {
-                // Kiểm tra 2 khoảng tiết có giao nhau không
-                const isOverlap = (lhp.tiet_bat_dau <= existing.tiet_ket_thuc) && (lhp.tiet_ket_thuc >= existing.tiet_bat_dau);
-                if (isOverlap) {
-                    client.release();
-                    return res.status(400).json({
-                        error: `Trùng lịch học vào Thứ ${lhp.thu} (Tiết ${lhp.tiet_bat_dau}-${lhp.tiet_ket_thuc}) với lớp đã đăng ký: ${existing.ten_lhp} (${existing.ma_lhp}, Tiết ${existing.tiet_bat_dau}-${existing.tiet_ket_thuc}).`
-                    });
-                }
-            }
-        }
-
-        // --- BƯỚC 5: Giao dịch phân tán an toàn (ACID Transaction) ---
-        await client.query('BEGIN');
-
-        // Khóa dòng lớp học phần để tránh Race Condition khi nhiều sinh viên đăng ký cùng lúc
-        const lockRes = await client.query(
-            `SELECT so_luong_hien_tai, so_luong_toi_da FROM lop_hoc_phan WHERE ma_lhp = $1 FOR UPDATE`,
-            [ma_lhp]
-        );
-        const currentLhp = lockRes.rows[0];
-
-        if (currentLhp.so_luong_hien_tai >= currentLhp.so_luong_toi_da) {
-            await client.query('ROLLBACK');
-            client.release();
-            return res.status(400).json({ error: 'Lớp học phần đã hết chỗ (sĩ số tối đa).' });
-        }
-
-        // Ghi nhận bản ghi đăng ký
-        await client.query(`
-            INSERT INTO dang_ky_hoc_phan (ma_sv, ma_lhp, ma_mon, trang_thai)
-            VALUES ($1, $2, $3, 'THANH_CONG')
-            ON CONFLICT (ma_sv, ma_lhp) 
-            DO UPDATE SET trang_thai = 'THANH_CONG', ngay_dang_ky = CURRENT_TIMESTAMP;
-        `, [maSv, ma_lhp, lhp.ma_mon]);
-
-        // Tăng sĩ số lớp học phần
-        await client.query(`
+        // Reserve slot (atomic, giữ CHECK constraint si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
+        const reserve = await client.query(`
             UPDATE lop_hoc_phan
-            SET so_luong_hien_tai = so_luong_hien_tai + 1
-            WHERE ma_lhp = $1
-        `, [ma_lhp]);
+            SET si_so_da_dang_ky = si_so_da_dang_ky + 1,
+                si_so_con_lai    = si_so_con_lai    - 1,
+                version          = version + 1,
+                updated_at       = CURRENT_TIMESTAMP
+            WHERE ma_lop = $1
+              AND trang_thai = 'MO'
+              AND si_so_con_lai > 0
+            RETURNING ma_lop
+        `, [ma_lop]);
+        if (reserve.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Lớp đã hết chỗ hoặc đã đóng.' });
+        }
+
+        // Ghi đăng ký
+        await client.query(`
+            INSERT INTO dang_ky_hoc_phan
+                (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai)
+            VALUES ($1, $2, $3, $4, $5, 'CONFIRMED')
+        `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
+
+        // Outbox event (cùng transaction)
+        await client.query(`
+            INSERT INTO outbox_event
+                (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+            VALUES ('DANG_KY', $1, 'REG_CONFIRMED', $2::jsonb, 'PENDING')
+        `, [maGd, JSON.stringify({ ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME })]);
 
         await client.query('COMMIT');
-        client.release();
 
-        // --- BƯỚC 6: Bắn Event lên Apache Kafka ---
-        const kafkaTopic = `node-${(lhp.ma_khoa || 'cntt').toLowerCase()}-events`;
-        sendKafkaEvent(kafkaTopic, {
+        // Bắn Kafka (fire-and-forget, không block response)
+        sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
             event_type: 'COURSE_REGISTERED',
-            ma_sv: maSv,
-            ma_lhp: lhp.ma_lhp,
-            ma_mon: lhp.ma_mon,
-            ma_khoa: lhp.ma_khoa,
+            ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME,
             timestamp: new Date().toISOString(),
-        });
+        }).catch(e => console.error('[Kafka]', e.message));
 
         return res.json({
             ok: true,
-            message: `Đăng ký thành công lớp học phần ${lhp.ten_lhp} (${lhp.ma_lhp})!`,
-            data: {
-                ma_sv: maSv,
-                ma_lhp: lhp.ma_lhp,
-                ten_lhp: lhp.ten_lhp,
-                thu: lhp.thu,
-                tiet: `${lhp.tiet_bat_dau} - ${lhp.tiet_ket_thuc}`,
-                phong_hoc: lhp.phong_hoc,
-            }
+            ma_gd: maGd,
+            message: `Đăng ký thành công lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
         });
-
     } catch (err) {
         await client.query('ROLLBACK');
+        console.error('[internalRegister]', err);
+        return res.status(500).json({ error: 'Lỗi giao dịch: ' + err.message });
+    } finally {
         client.release();
-        console.error('[registerCourse]', err);
-        return res.status(500).json({ error: 'Lỗi máy chủ khi đăng ký học phần: ' + err.message });
     }
 }
 
-/**
- * 5. Lấy danh sách các lớp học phần sinh viên đã đăng ký
- * GET /api/registration/my-classes?ma_sv=...
- */
-async function getMyClasses(req, res) {
-    const maSv = req.user?.ma_sv || req.query?.ma_sv;
-    if (!maSv) {
-        return res.status(400).json({ error: 'Thiếu mã sinh viên.' });
+// ============================================================
+// 4. Hủy đăng ký (idempotent, hoàn slot đúng 1 lần)
+// POST /internal/cancel  body: { ma_lop }
+// ============================================================
+async function internalCancel(req, res) {
+    const maSv = req.headers['x-user-ma-sv'] || req.body.ma_sv;
+    const { ma_lop } = req.body;
+
+    if (!maSv || !ma_lop) {
+        return res.status(400).json({ error: 'Thiếu mã SV hoặc mã lớp.' });
     }
 
-    try {
-        const pool = pools.shared;
-        const result = await pool.query(`
-            SELECT dk.id, dk.ma_sv, dk.ma_lhp, dk.ma_mon, dk.ngay_dang_ky, dk.trang_thai,
-                   l.ten_lhp, l.giang_vien, l.thu, l.tiet_bat_dau, l.tiet_ket_thuc, l.phong_hoc,
-                   l.ma_khoa,
-                   d.so_tin_chi
-            FROM dang_ky_hoc_phan dk
-            JOIN lop_hoc_phan l ON dk.ma_lhp = l.ma_lhp
-            LEFT JOIN danh_muc_mon_hoc d ON l.ma_mon = d.ma_mon
-            WHERE dk.ma_sv = $1 AND dk.trang_thai = 'THANH_CONG'
-            ORDER BY dk.ngay_dang_ky DESC
-        `, [maSv]);
-
-        res.json(result.rows);
-    } catch (err) {
-        console.error('[getMyClasses]', err);
-        res.status(500).json({ error: 'Lỗi khi tải lịch học đã đăng ký.' });
-    }
-}
-
-/**
- * 6. Hủy đăng ký một lớp học phần
- * POST /api/registration/cancel
- * Body: { ma_lhp: string, ma_sv?: string }
- */
-async function cancelRegistration(req, res) {
-    const maSv = req.user?.ma_sv || req.body?.ma_sv;
-    const { ma_lhp } = req.body || {};
-
-    if (!maSv || !ma_lhp) {
-        return res.status(400).json({ error: 'Thiếu mã sinh viên hoặc mã lớp học phần.' });
-    }
-
-    const pool = pools.shared;
     const client = await pool.connect();
-
     try {
         await client.query('BEGIN');
 
-        const checkRes = await client.query(
-            `SELECT * FROM dang_ky_hoc_phan WHERE ma_sv = $1 AND ma_lhp = $2 AND trang_thai = 'THANH_CONG'`,
-            [maSv, ma_lhp]
-        );
+        // Chỉ UPDATE khi đang PENDING/CONFIRMED -> rowCount=0 nếu gửi lặp
+        const cancelRes = await client.query(`
+            UPDATE dang_ky_hoc_phan
+            SET trang_thai    = 'CANCELLED',
+                thoi_gian_huy = CURRENT_TIMESTAMP
+            WHERE ma_sv = $1 AND ma_lop = $2
+              AND trang_thai IN ('PENDING','CONFIRMED')
+            RETURNING ma_gd
+        `, [maSv, ma_lop]);
 
-        if (checkRes.rowCount === 0) {
+        if (cancelRes.rowCount === 0) {
             await client.query('ROLLBACK');
-            client.release();
-            return res.status(404).json({ error: 'Bạn chưa đăng ký lớp học phần này hoặc đã hủy trước đó.' });
+            return res.status(404).json({ error: 'Không có đăng ký còn hiệu lực để hủy.' });
         }
 
-        // Cập nhật trạng thái thành DA_HUY
-        await client.query(
-            `UPDATE dang_ky_hoc_phan SET trang_thai = 'DA_HUY' WHERE ma_sv = $1 AND ma_lhp = $2`,
-            [maSv, ma_lhp]
-        );
+        const maGd = cancelRes.rows[0].ma_gd;
 
-        // Giảm sĩ số lớp học phần
-        await client.query(
-            `UPDATE lop_hoc_phan SET so_luong_hien_tai = GREATEST(so_luong_hien_tai - 1, 0) WHERE ma_lhp = $1`,
-            [ma_lhp]
-        );
+        // Hoàn slot (đồng thời 2 cột để thỏa CHECK)
+        await client.query(`
+            UPDATE lop_hoc_phan
+            SET si_so_da_dang_ky = si_so_da_dang_ky - 1,
+                si_so_con_lai    = si_so_con_lai    + 1,
+                version          = version + 1,
+                updated_at       = CURRENT_TIMESTAMP
+            WHERE ma_lop = $1
+        `, [ma_lop]);
+
+        // Outbox
+        await client.query(`
+            INSERT INTO outbox_event
+                (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+            VALUES ('DANG_KY', $1, 'REG_CANCELLED', $2::jsonb, 'PENDING')
+        `, [maGd, JSON.stringify({ ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME })]);
 
         await client.query('COMMIT');
-        client.release();
 
-        // Bắn sự kiện Kafka
-        sendKafkaEvent('registration-events', {
+        sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
             event_type: 'COURSE_CANCELLED',
-            ma_sv: maSv,
-            ma_lhp: ma_lhp,
+            ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME,
             timestamp: new Date().toISOString(),
-        });
+        }).catch(e => console.error('[Kafka]', e.message));
 
-        res.json({ ok: true, message: `Hủy đăng ký lớp ${ma_lhp} thành công!` });
+        return res.json({ ok: true, message: `Hủy đăng ký lớp ${ma_lop} thành công.` });
     } catch (err) {
         await client.query('ROLLBACK');
+        console.error('[internalCancel]', err);
+        return res.status(500).json({ error: err.message });
+    } finally {
         client.release();
-        console.error('[cancelRegistration]', err);
-        res.status(500).json({ error: 'Lỗi khi hủy học phần: ' + err.message });
     }
 }
 
 module.exports = {
-    getRegistrationPeriods,
-    getCourses,
-    getClasses,
-    registerCourse,
-    getMyClasses,
-    cancelRegistration,
+    getInternalClasses,
+    getInternalMyClasses,
+    internalRegister,
+    internalCancel,
 };

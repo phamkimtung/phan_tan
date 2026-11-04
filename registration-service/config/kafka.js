@@ -1,71 +1,48 @@
 // registration-service/config/kafka.js
-const { spawn } = require('child_process');
-const path = require('path');
-const fs = require('fs');
+// Nếu chưa cấu hình Kafka -> no-op (không crash hệ thống)
+const { Kafka } = require('kafkajs');
 
-/**
- * Gửi sự kiện Kafka
- * @param {string} topic Tên topic (VD: node-cntt-events)
- * @param {object} eventData Dữ liệu sự kiện
- */
-async function sendKafkaEvent(topic, eventData) {
-    const payload = {
-        topic,
-        event: eventData,
-        timestamp: new Date().toISOString(),
-    };
+const ENABLED = !!(process.env.KAFKA_BOOTSTRAP_SERVERS && process.env.KAFKA_USER && process.env.KAFKA_PASSWORD);
 
-    console.log(`[Kafka Event Emitted] [${topic}]:`, JSON.stringify(payload, null, 2));
+let producer = null;
+let producerReady = false;
 
-    // Kiểm tra xem script kafka_client.py và cert có sẵn không
-    const pyScript = fs.existsSync(path.join(__dirname, '../../shared/scripts/kafka_client.py'))
-        ? path.join(__dirname, '../../shared/scripts/kafka_client.py')
-        : path.join(__dirname, '../../kafka_client.py');
+if (ENABLED) {
+    const kafka = new Kafka({
+        clientId: `registration-node-${process.env.NODE_NAME || 'CNTT'}`,
+        brokers: [process.env.KAFKA_BOOTSTRAP_SERVERS],
+        ssl: true,
+        sasl: {
+            mechanism: 'plain',
+            username: process.env.KAFKA_USER,
+            password: process.env.KAFKA_PASSWORD,
+        },
+    });
+    producer = kafka.producer();
+}
 
-    const caPem = fs.existsSync(path.join(__dirname, '../../shared/certs/ca.pem'))
-        ? path.join(__dirname, '../../shared/certs/ca.pem')
-        : path.join(__dirname, '../../ca.pem');
+async function ensureProducer() {
+    if (!producer || producerReady) return;
+    await producer.connect();
+    producerReady = true;
+    console.log('[Kafka] Producer connected');
+}
 
-    if (fs.existsSync(pyScript) && fs.existsSync(caPem)) {
-        try {
-            // Chạy Python script nền để gửi sự kiện mà không block request chính
-            const pyProcess = spawn('python', [
-                '-c',
-                `
-import sys, json
-from kafka_client import send_event
-data = json.loads(sys.argv[1])
-topic = sys.argv[2]
-try:
-    send_event(topic, data)
-    print("SUCCESS")
-except Exception as e:
-    print(f"ERROR: {e}")
-`,
-                JSON.stringify(eventData),
-                topic
-            ], {
-                cwd: path.dirname(pyScript),
-                stdio: ['ignore', 'pipe', 'pipe']
-            });
-
-            pyProcess.stdout.on('data', (d) => {
-                const out = d.toString().trim();
-                if (out.includes('SUCCESS')) {
-                    console.log(`[Kafka] Gửi thành công tới topic ${topic}`);
-                }
-            });
-
-            pyProcess.stderr.on('data', (d) => {
-                // Không crash ứng dụng nếu Kafka broker tạm thời không khả dụng
-                console.warn(`[Kafka Warning]:`, d.toString().trim());
-            });
-        } catch (err) {
-            console.warn(`[Kafka Warning] Không thể gọi Python Kafka Producer:`, err.message);
-        }
+async function sendKafkaEvent(topic, payload) {
+    if (!ENABLED) {
+        console.log(`[Kafka][SKIP] ${topic}: ${payload?.event_type}`);
+        return;
+    }
+    try {
+        await ensureProducer();
+        await producer.send({
+            topic,
+            messages: [{ value: JSON.stringify(payload) }],
+        });
+        console.log(`[Kafka] Sent to ${topic}: ${payload?.event_type}`);
+    } catch (err) {
+        console.error(`[Kafka] Send error to ${topic}:`, err.message);
     }
 }
 
-module.exports = {
-    sendKafkaEvent,
-};
+module.exports = { sendKafkaEvent };

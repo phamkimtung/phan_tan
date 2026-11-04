@@ -1,0 +1,447 @@
+-- ============================================================
+-- SHARED DB SCHEMA
+-- ============================================================
+
+-- 1. Bảng khoa (tạo trước vì các bảng khác tham chiếu tới)
+CREATE TABLE khoa (
+    ma_khoa         VARCHAR(10) PRIMARY KEY,
+    ten_khoa        VARCHAR(100) NOT NULL UNIQUE,
+    ten_node        VARCHAR(50)  NOT NULL UNIQUE,
+    node_endpoint   VARCHAR(255) NOT NULL,
+    kafka_topic     VARCHAR(100),
+    trang_thai      VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+
+-- 2. Bảng sinh_vien
+CREATE TABLE sinh_vien (
+    ma_sv           VARCHAR(20) PRIMARY KEY,
+    ho_ten          VARCHAR(100) NOT NULL,
+    ngay_sinh       DATE,
+    gioi_tinh       CHAR(1) CHECK (gioi_tinh IN ('M','F')),
+    email           VARCHAR(100) NOT NULL UNIQUE,
+    so_dien_thoai   VARCHAR(15),
+    ma_khoa         VARCHAR(10) NOT NULL REFERENCES khoa(ma_khoa),
+    chuyen_nganh    VARCHAR(100),
+    khoa_hoc        VARCHAR(10),
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'DANG_HOC'
+                    CHECK (trang_thai IN ('DANG_HOC','BAO_LUU','TOT_NGHIEP')),
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP
+);
+CREATE INDEX idx_sv_khoa ON sinh_vien(ma_khoa);
+
+-- 3. Bảng tai_khoan
+CREATE TABLE tai_khoan (
+    ma_tk           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username        VARCHAR(50) NOT NULL UNIQUE,
+    password_hash   VARCHAR(255) NOT NULL,
+    ma_sv           VARCHAR(20) UNIQUE REFERENCES sinh_vien(ma_sv),
+    vai_tro         VARCHAR(20) NOT NULL
+                    CHECK (vai_tro IN ('SINH_VIEN','GIANG_VIEN','ADMIN')),
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (trang_thai IN ('ACTIVE','LOCKED')),
+    last_login      TIMESTAMP,
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_tk_sv CHECK (vai_tro <> 'SINH_VIEN' OR ma_sv IS NOT NULL)
+);
+
+-- 4. Bảng danh_muc_mon_hoc
+CREATE TABLE danh_muc_mon_hoc (
+    ma_mon          VARCHAR(20) PRIMARY KEY,
+    ten_mon         VARCHAR(150) NOT NULL,
+    so_tin_chi      INT NOT NULL CHECK (so_tin_chi > 0),
+    ma_khoa         VARCHAR(10) NOT NULL REFERENCES khoa(ma_khoa),
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (trang_thai IN ('ACTIVE','INACTIVE')),
+    synced_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_dmmh_khoa ON danh_muc_mon_hoc(ma_khoa);
+
+-- 5. Bảng dieu_kien_tien_quyet
+CREATE TABLE dieu_kien_tien_quyet (
+    id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_mon              VARCHAR(20) NOT NULL REFERENCES danh_muc_mon_hoc(ma_mon),
+    ma_mon_tien_quyet   VARCHAR(20) NOT NULL REFERENCES danh_muc_mon_hoc(ma_mon),
+    loai                VARCHAR(20) NOT NULL DEFAULT 'TIEN_QUYET'
+                        CHECK (loai IN ('TIEN_QUYET','SONG_HANH')),
+    diem_toi_thieu      NUMERIC(3,1) NOT NULL DEFAULT 4.0
+                        CHECK (diem_toi_thieu >= 0 AND diem_toi_thieu <= 10),
+    ghi_chu             TEXT,
+    UNIQUE (ma_mon, ma_mon_tien_quyet),
+    CHECK (ma_mon <> ma_mon_tien_quyet)
+);
+CREATE INDEX idx_dktq_ma_mon ON dieu_kien_tien_quyet(ma_mon);
+
+-- 6. Bảng ket_qua_hoc_tap
+CREATE TABLE ket_qua_hoc_tap (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_sv           VARCHAR(20) NOT NULL REFERENCES sinh_vien(ma_sv),
+    ma_mon          VARCHAR(20) NOT NULL REFERENCES danh_muc_mon_hoc(ma_mon),
+    ma_lop          VARCHAR(30) NOT NULL,
+    hoc_ky          VARCHAR(10) NOT NULL,
+    nam_hoc         VARCHAR(10) NOT NULL,
+    diem_so         NUMERIC(3,1) CHECK (diem_so IS NULL OR (diem_so >= 0 AND diem_so <= 10)),
+    diem_chu        VARCHAR(2),
+    trang_thai      VARCHAR(20) NOT NULL
+                    CHECK (trang_thai IN ('DAT','KHONG_DAT')),
+    nguon_du_lieu   VARCHAR(50) NOT NULL,
+    synced_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (ma_sv, ma_lop)
+);
+CREATE INDEX idx_kq_sv_mon ON ket_qua_hoc_tap(ma_sv, ma_mon);
+
+-- 7. Bảng dot_dang_ky
+CREATE TABLE dot_dang_ky (
+    id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    hoc_ky              VARCHAR(10) NOT NULL,
+    nam_hoc             VARCHAR(10) NOT NULL,
+    thoi_gian_bat_dau   TIMESTAMP NOT NULL,
+    thoi_gian_ket_thuc  TIMESTAMP NOT NULL,
+    trang_thai          VARCHAR(20) NOT NULL DEFAULT 'CHUA_MO'
+                        CHECK (trang_thai IN ('CHUA_MO','DANG_MO','DA_DONG')),
+    ghi_chu             TEXT,
+    UNIQUE (hoc_ky, nam_hoc),
+    CHECK (thoi_gian_ket_thuc > thoi_gian_bat_dau)
+);
+
+-- 8. Bảng giao_dich_dang_ky
+CREATE TABLE giao_dich_dang_ky (
+    ma_gd           UUID PRIMARY KEY,
+    ma_sv           VARCHAR(20) NOT NULL REFERENCES sinh_vien(ma_sv),
+    ma_lop          VARCHAR(30) NOT NULL,
+    ma_khoa         VARCHAR(10) NOT NULL REFERENCES khoa(ma_khoa),
+    ma_mon          VARCHAR(20) NOT NULL REFERENCES danh_muc_mon_hoc(ma_mon),
+    phuong_thuc     VARCHAR(10) NOT NULL
+                    CHECK (phuong_thuc IN ('LOCAL','2PC','SAGA')),
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                    CHECK (trang_thai IN ('PENDING','PREPARING','PREPARED',
+                                          'COMMITTING','COMMITTED','ABORTING',
+                                          'ABORTED','COMPLETED','FAILED')),
+    so_lan_thu      INT NOT NULL DEFAULT 0 CHECK (so_lan_thu >= 0),
+    error_message   TEXT,
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMP,
+    completed_at    TIMESTAMP
+);
+CREATE INDEX idx_gd_sv ON giao_dich_dang_ky(ma_sv);
+CREATE INDEX idx_gd_trangthai ON giao_dich_dang_ky(trang_thai);
+CREATE INDEX idx_gd_lop ON giao_dich_dang_ky(ma_lop);
+
+-- 9. Bảng chi_tiet_giao_dich
+CREATE TABLE chi_tiet_giao_dich (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_gd             UUID NOT NULL REFERENCES giao_dich_dang_ky(ma_gd),
+    buoc              INT NOT NULL CHECK (buoc > 0),
+    ten_buoc          VARCHAR(50) NOT NULL,
+    node_thuc_hien    VARCHAR(50) NOT NULL,
+    trang_thai        VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                      CHECK (trang_thai IN ('PENDING','SUCCESS','FAILED')),
+    request_payload   JSONB,
+    response_payload  JSONB,
+    thoi_gian         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (ma_gd, buoc)
+);
+
+-- 10. Bảng processed_event
+CREATE TABLE processed_event (
+    nguon_node    VARCHAR(50) NOT NULL,
+    event_id      BIGINT NOT NULL,
+    consumer      VARCHAR(50) NOT NULL,
+    processed_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (nguon_node, event_id, consumer)
+);
+-- ============================================================
+-- NODE KHOA SCHEMA (mẫu cho CNTT — đổi mã khoa cho node khác)
+-- ============================================================
+
+-- 1. Bảng giang_vien
+CREATE TABLE giang_vien (
+    ma_gv       VARCHAR(20) PRIMARY KEY,
+    ho_ten      VARCHAR(100) NOT NULL,
+    email       VARCHAR(100) NOT NULL UNIQUE,
+    hoc_vi      VARCHAR(50),
+    ma_khoa     VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CNTT'),
+    trang_thai  VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_gv_khoa ON giang_vien(ma_khoa);
+
+-- 2. Bảng mon_hoc
+CREATE TABLE mon_hoc (
+    ma_mon       VARCHAR(20) PRIMARY KEY,
+    ten_mon      VARCHAR(150) NOT NULL,
+    so_tin_chi   INT NOT NULL CHECK (so_tin_chi > 0),
+    loai_mon     VARCHAR(20) NOT NULL
+                 CHECK (loai_mon IN ('BAT_BUOC','TU_CHON','DAI_CUONG')),
+    ma_khoa      VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CNTT'),
+    mo_ta        TEXT,
+    trang_thai   VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                 CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_mh_khoa ON mon_hoc(ma_khoa);
+
+-- 3. Bảng lop_hoc_phan
+CREATE TABLE lop_hoc_phan (
+    ma_lop              VARCHAR(30) PRIMARY KEY,
+    ma_mon              VARCHAR(20) NOT NULL REFERENCES mon_hoc(ma_mon),
+    ma_khoa             VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CNTT'),
+    ma_gv               VARCHAR(20) NOT NULL REFERENCES giang_vien(ma_gv),
+    hoc_ky              VARCHAR(10) NOT NULL,
+    nam_hoc             VARCHAR(10) NOT NULL,
+    si_so_toi_da        INT NOT NULL CHECK (si_so_toi_da > 0),
+    si_so_da_dang_ky    INT NOT NULL DEFAULT 0 CHECK (si_so_da_dang_ky >= 0),
+    si_so_con_lai       INT NOT NULL CHECK (si_so_con_lai >= 0),
+    phong_hoc           VARCHAR(50),
+    trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
+                        CHECK (trang_thai IN ('MO','DONG','HUY')),
+    version             INT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP,
+    CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
+);
+CREATE INDEX idx_lhp_hk ON lop_hoc_phan(hoc_ky, nam_hoc);
+CREATE INDEX idx_lhp_mon ON lop_hoc_phan(ma_mon);
+CREATE INDEX idx_lhp_khoa ON lop_hoc_phan(ma_khoa);
+
+-- 4. Bảng lich_hoc
+CREATE TABLE lich_hoc (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_lop          VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    thu             INT NOT NULL CHECK (thu BETWEEN 2 AND 8),
+    tiet_bat_dau    INT NOT NULL CHECK (tiet_bat_dau BETWEEN 1 AND 12),
+    tiet_ket_thuc   INT NOT NULL CHECK (tiet_ket_thuc BETWEEN 1 AND 12),
+    phong_hoc       VARCHAR(50),
+    CONSTRAINT chk_tiet CHECK (tiet_ket_thuc >= tiet_bat_dau),
+    UNIQUE (ma_lop, thu, tiet_bat_dau)
+);
+CREATE INDEX idx_lh_lop ON lich_hoc(ma_lop);
+
+-- 5. Bảng dang_ky_hoc_phan
+CREATE TABLE dang_ky_hoc_phan (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_gd             UUID NOT NULL UNIQUE,
+    ma_sv             VARCHAR(20) NOT NULL,
+    ma_lop            VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    hoc_ky            VARCHAR(10) NOT NULL,
+    nam_hoc           VARCHAR(10) NOT NULL,
+    trang_thai        VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                      CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
+    han_giu_cho       TIMESTAMP,
+    thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    thoi_gian_huy     TIMESTAMP
+);
+CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
+CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
+CREATE INDEX idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho)
+    WHERE trang_thai = 'PENDING';
+
+-- 6. Bảng outbox_event
+CREATE TABLE outbox_event (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    aggregate_type  VARCHAR(50) NOT NULL,
+    aggregate_id    VARCHAR(50) NOT NULL,
+    event_type      VARCHAR(50) NOT NULL,
+    payload         JSONB NOT NULL,
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                    CHECK (trang_thai IN ('PENDING','SENT','FAILED')),
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at         TIMESTAMP
+);
+CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);
+-- ============================================================
+-- NODE KHOA SCHEMA (mẫu cho KT — đổi mã khoa cho node khác)
+-- ============================================================
+
+-- 1. Bảng giang_vien
+CREATE TABLE giang_vien (
+    ma_gv       VARCHAR(20) PRIMARY KEY,
+    ho_ten      VARCHAR(100) NOT NULL,
+    email       VARCHAR(100) NOT NULL UNIQUE,
+    hoc_vi      VARCHAR(50),
+    ma_khoa     VARCHAR(10) NOT NULL CHECK (ma_khoa = 'KT'),
+    trang_thai  VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_gv_khoa ON giang_vien(ma_khoa);
+
+-- 2. Bảng mon_hoc
+CREATE TABLE mon_hoc (
+    ma_mon       VARCHAR(20) PRIMARY KEY,
+    ten_mon      VARCHAR(150) NOT NULL,
+    so_tin_chi   INT NOT NULL CHECK (so_tin_chi > 0),
+    loai_mon     VARCHAR(20) NOT NULL
+                 CHECK (loai_mon IN ('BAT_BUOC','TU_CHON','DAI_CUONG')),
+    ma_khoa      VARCHAR(10) NOT NULL CHECK (ma_khoa = 'KT'),
+    mo_ta        TEXT,
+    trang_thai   VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                 CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_mh_khoa ON mon_hoc(ma_khoa);
+
+-- 3. Bảng lop_hoc_phan
+CREATE TABLE lop_hoc_phan (
+    ma_lop              VARCHAR(30) PRIMARY KEY,
+    ma_mon              VARCHAR(20) NOT NULL REFERENCES mon_hoc(ma_mon),
+    ma_khoa             VARCHAR(10) NOT NULL CHECK (ma_khoa = 'KT'),
+    ma_gv               VARCHAR(20) NOT NULL REFERENCES giang_vien(ma_gv),
+    hoc_ky              VARCHAR(10) NOT NULL,
+    nam_hoc             VARCHAR(10) NOT NULL,
+    si_so_toi_da        INT NOT NULL CHECK (si_so_toi_da > 0),
+    si_so_da_dang_ky    INT NOT NULL DEFAULT 0 CHECK (si_so_da_dang_ky >= 0),
+    si_so_con_lai       INT NOT NULL CHECK (si_so_con_lai >= 0),
+    phong_hoc           VARCHAR(50),
+    trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
+                        CHECK (trang_thai IN ('MO','DONG','HUY')),
+    version             INT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP,
+    CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
+);
+CREATE INDEX idx_lhp_hk ON lop_hoc_phan(hoc_ky, nam_hoc);
+CREATE INDEX idx_lhp_mon ON lop_hoc_phan(ma_mon);
+CREATE INDEX idx_lhp_khoa ON lop_hoc_phan(ma_khoa);
+
+-- 4. Bảng lich_hoc
+CREATE TABLE lich_hoc (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_lop          VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    thu             INT NOT NULL CHECK (thu BETWEEN 2 AND 8),
+    tiet_bat_dau    INT NOT NULL CHECK (tiet_bat_dau BETWEEN 1 AND 12),
+    tiet_ket_thuc   INT NOT NULL CHECK (tiet_ket_thuc BETWEEN 1 AND 12),
+    phong_hoc       VARCHAR(50),
+    CONSTRAINT chk_tiet CHECK (tiet_ket_thuc >= tiet_bat_dau),
+    UNIQUE (ma_lop, thu, tiet_bat_dau)
+);
+CREATE INDEX idx_lh_lop ON lich_hoc(ma_lop);
+
+-- 5. Bảng dang_ky_hoc_phan
+CREATE TABLE dang_ky_hoc_phan (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_gd             UUID NOT NULL UNIQUE,
+    ma_sv             VARCHAR(20) NOT NULL,
+    ma_lop            VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    hoc_ky            VARCHAR(10) NOT NULL,
+    nam_hoc           VARCHAR(10) NOT NULL,
+    trang_thai        VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                      CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
+    han_giu_cho       TIMESTAMP,
+    thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    thoi_gian_huy     TIMESTAMP
+);
+CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
+CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
+CREATE INDEX idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho)
+    WHERE trang_thai = 'PENDING';
+
+-- 6. Bảng outbox_event
+CREATE TABLE outbox_event (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    aggregate_type  VARCHAR(50) NOT NULL,
+    aggregate_id    VARCHAR(50) NOT NULL,
+    event_type      VARCHAR(50) NOT NULL,
+    payload         JSONB NOT NULL,
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                    CHECK (trang_thai IN ('PENDING','SENT','FAILED')),
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at         TIMESTAMP
+);
+CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);
+-- ============================================================
+-- NODE KHOA SCHEMA (mẫu cho CK — đổi mã khoa cho node khác)
+-- ============================================================
+
+-- 1. Bảng giang_vien
+CREATE TABLE giang_vien (
+    ma_gv       VARCHAR(20) PRIMARY KEY,
+    ho_ten      VARCHAR(100) NOT NULL,
+    email       VARCHAR(100) NOT NULL UNIQUE,
+    hoc_vi      VARCHAR(50),
+    ma_khoa     VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CK'),
+    trang_thai  VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_gv_khoa ON giang_vien(ma_khoa);
+
+-- 2. Bảng mon_hoc
+CREATE TABLE mon_hoc (
+    ma_mon       VARCHAR(20) PRIMARY KEY,
+    ten_mon      VARCHAR(150) NOT NULL,
+    so_tin_chi   INT NOT NULL CHECK (so_tin_chi > 0),
+    loai_mon     VARCHAR(20) NOT NULL
+                 CHECK (loai_mon IN ('BAT_BUOC','TU_CHON','DAI_CUONG')),
+    ma_khoa      VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CK'),
+    mo_ta        TEXT,
+    trang_thai   VARCHAR(20) NOT NULL DEFAULT 'ACTIVE'
+                 CHECK (trang_thai IN ('ACTIVE','INACTIVE'))
+);
+CREATE INDEX idx_mh_khoa ON mon_hoc(ma_khoa);
+
+-- 3. Bảng lop_hoc_phan
+CREATE TABLE lop_hoc_phan (
+    ma_lop              VARCHAR(30) PRIMARY KEY,
+    ma_mon              VARCHAR(20) NOT NULL REFERENCES mon_hoc(ma_mon),
+    ma_khoa             VARCHAR(10) NOT NULL CHECK (ma_khoa = 'CK'),
+    ma_gv               VARCHAR(20) NOT NULL REFERENCES giang_vien(ma_gv),
+    hoc_ky              VARCHAR(10) NOT NULL,
+    nam_hoc             VARCHAR(10) NOT NULL,
+    si_so_toi_da        INT NOT NULL CHECK (si_so_toi_da > 0),
+    si_so_da_dang_ky    INT NOT NULL DEFAULT 0 CHECK (si_so_da_dang_ky >= 0),
+    si_so_con_lai       INT NOT NULL CHECK (si_so_con_lai >= 0),
+    phong_hoc           VARCHAR(50),
+    trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
+                        CHECK (trang_thai IN ('MO','DONG','HUY')),
+    version             INT NOT NULL DEFAULT 0,
+    created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMP,
+    CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
+);
+CREATE INDEX idx_lhp_hk ON lop_hoc_phan(hoc_ky, nam_hoc);
+CREATE INDEX idx_lhp_mon ON lop_hoc_phan(ma_mon);
+CREATE INDEX idx_lhp_khoa ON lop_hoc_phan(ma_khoa);
+
+-- 4. Bảng lich_hoc
+CREATE TABLE lich_hoc (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_lop          VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    thu             INT NOT NULL CHECK (thu BETWEEN 2 AND 8),
+    tiet_bat_dau    INT NOT NULL CHECK (tiet_bat_dau BETWEEN 1 AND 12),
+    tiet_ket_thuc   INT NOT NULL CHECK (tiet_ket_thuc BETWEEN 1 AND 12),
+    phong_hoc       VARCHAR(50),
+    CONSTRAINT chk_tiet CHECK (tiet_ket_thuc >= tiet_bat_dau),
+    UNIQUE (ma_lop, thu, tiet_bat_dau)
+);
+CREATE INDEX idx_lh_lop ON lich_hoc(ma_lop);
+
+-- 5. Bảng dang_ky_hoc_phan
+CREATE TABLE dang_ky_hoc_phan (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    ma_gd             UUID NOT NULL UNIQUE,
+    ma_sv             VARCHAR(20) NOT NULL,
+    ma_lop            VARCHAR(30) NOT NULL REFERENCES lop_hoc_phan(ma_lop),
+    hoc_ky            VARCHAR(10) NOT NULL,
+    nam_hoc           VARCHAR(10) NOT NULL,
+    trang_thai        VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                      CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
+    han_giu_cho       TIMESTAMP,
+    thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    thoi_gian_huy     TIMESTAMP
+);
+CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
+CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
+CREATE INDEX idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho)
+    WHERE trang_thai = 'PENDING';
+
+-- 6. Bảng outbox_event
+CREATE TABLE outbox_event (
+    id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    aggregate_type  VARCHAR(50) NOT NULL,
+    aggregate_id    VARCHAR(50) NOT NULL,
+    event_type      VARCHAR(50) NOT NULL,
+    payload         JSONB NOT NULL,
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                    CHECK (trang_thai IN ('PENDING','SENT','FAILED')),
+    created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at         TIMESTAMP
+);
+CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);

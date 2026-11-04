@@ -1,211 +1,285 @@
-# Hệ Thống Đăng Ký Học Phần Phân Tán (Microservices)
+# Hệ Thống Đăng Ký Học Phần Phân Tán (Microservices Architecture)
 
-Hệ thống phân tán phục vụ đăng ký học phần, xây dựng theo kiến trúc **Microservices** với **NeonDB (PostgreSQL phân tán)**, **Node.js/Express**, và **Apache Kafka**.
+Hệ thống phân tán phục vụ đăng ký tín chỉ và quản lý học phần, được thiết kế theo kiến trúc **Microservices & Database per Service / Sharding theo Khoa** với **NeonDB (PostgreSQL)**, **Node.js/Express**, và **Apache Kafka (Aiven Cloud)**.
 
 ---
 
-## 📁 Cấu Trúc Thư Mục
+## 📁 Cấu Trúc Thư Mục Thực Tế
 
 ```text
 pha_tan/
-├── auth-service/                      # Service 1: Xác thực & API Gateway (Port 3000)
+├── auth-service/                      # Service 1: Xác Thực & API Gateway / Aggregator (Port 3000)
 │   ├── config/
-│   │   └── db.js                      # Kết nối NeonDB (shared + các node)
+│   │   ├── db.js                      # Kết nối NeonDB Shared & các node
+│   │   └── kafka_client.py            # Python client phụ trợ Kafka
 │   ├── controllers/
-│   │   ├── authController.js          # Đăng nhập / Đăng xuất
-│   │   └── userController.js          # Profile sinh viên, danh sách accounts
+│   │   ├── authController.js          # Xử lý đăng nhập (bcrypt, session), đăng xuất
+│   │   └── userController.js          # Thông tin cá nhân, danh sách tài khoản, danh sách khoa
 │   ├── middlewares/
-│   │   └── authMiddleware.js          # Kiểm tra session & quyền ADMIN
+│   │   └── authMiddleware.js          # Kiểm tra phiên đăng nhập session & quyền ADMIN
 │   ├── routes/
-│   │   ├── auth.js                    # /api/login, /api/logout
-│   │   └── users.js                   # /api/me, /api/accounts, /api/khoa
-│   ├── server.js                      # Express server + reverse proxy → Port 3001
-│   └── package.json
+│   │   ├── auth.js                    # Endpoints /api/login, /api/logout
+│   │   └── users.js                   # Endpoints /api/me, /api/accounts, /api/khoa
+│   ├── server.js                      # Gateway, serve Frontend static, Aggregator điều hướng 3 Node
+│   └── package.json                   # Dependencies riêng của auth-service
 │
-├── registration-service/              # Service 2: Đăng Ký Học Phần (Port 3001)
+├── registration-service/              # Service 2: Microservice Đăng Ký Học Phần Theo Node (3001, 3002, 3003)
 │   ├── config/
-│   │   ├── db.js                      # Kết nối DB phân tán
-│   │   └── kafka.js                   # Gửi sự kiện lên Apache Kafka
+│   │   ├── db.js                      # Kết nối cơ sở dữ liệu riêng của Node (CNTT, KT, CK)
+│   │   └── kafka.js                   # Phát sự kiện giao dịch đăng ký lên Apache Kafka topic
 │   ├── controllers/
-│   │   └── registrationController.js  # Transaction ACID, kiểm tra trùng lịch
+│   │   └── registrationController.js  # Transaction ACID (FOR UPDATE), kiểm tra sĩ số, trùng lịch
 │   ├── middlewares/
-│   │   └── authHeader.js              # Nhận diện sinh viên qua Gateway header
+│   │   └── authHeader.js              # Nhận diện ngữ cảnh sinh viên từ Gateway header
 │   ├── routes/
-│   │   └── registrationRoutes.js      # /api/registration/*
-│   ├── init-db.js                     # Tạo bảng & dữ liệu mẫu lớp học phần
-│   ├── server.js                      # Express server độc lập
-│   └── package.json
+│   │   └── registrationRoutes.js      # /api/registration/(classes, register, cancel, my-classes...)
+│   ├── init-db.js                     # Script nạp dữ liệu mẫu theo NODE_NAME (CNTT, KT, CK)
+│   ├── server.js                      # Express server chạy đa thực thể theo NODE_NAME & PORT
+│   └── package.json                   # Dependencies riêng của registration-service
 │
-├── frontend/                          # Giao diện Web (HTML/CSS/JS)
-│   ├── css/style.css
+├── frontend/                          # Giao Diện Web SPA Client
+│   ├── css/
+│   │   └── style.css                  # CSS giao diện responsive, hiện đại
 │   ├── js/
-│   │   ├── login.js
-│   │   └── dashboard.js
-│   ├── login.html
-│   └── dashboard.html
+│   │   ├── login.js                   # Xử lý gửi request đăng nhập & lưu phiên
+│   │   └── dashboard.js               # Đăng ký môn, hủy môn, xem TKB & thời gian thực
+│   ├── login.html                     # Trang đăng nhập tài khoản
+│   └── dashboard.html                 # Trang tổng quan & đăng ký tín chỉ sinh viên
 │
-├── seed.js                            # Khởi tạo dữ liệu mẫu (khoa, sinh viên, tài khoản)
-├── kafka_client.py                    # Python Kafka Producer
-├── .env                               # ⚠️ File cấu hình DUY NHẤT (không push lên git)
-├── .env.example                       # Mẫu cấu hình để tham khảo
-├── .gitignore
-├── package.json                       # Scripts điều phối chạy toàn bộ hệ thống
-└── README.md
+├── backend/                           # Thư mục tương thích ngược
+│   └── server.js                      # Forwarder gọi sang auth-service/server.js
+│
+├── dang-ky-hoc-phan-backend/          # Thư mục lưu trữ phiên bản backend cũ (monolithic)
+│   └── ca.pem                         # Chứng chỉ SSL kết nối Aiven Kafka
+│
+├── db.txt                             # DDL SQL Schema hoàn chỉnh cho Shared DB và 3 Node Khoa
+├── seed.js                            # Script nạp dữ liệu gốc vào Shared DB (khoa, tài khoản, môn học)
+├── kafka_client.py                    # Script Python demo producer gửi message lên Apache Kafka
+├── .env                               # File cấu hình biến môi trường DUY NHẤT (không commit git)
+├── .env.example                       # Mẫu cấu hình môi trường chuẩn
+├── .gitignore                         # Danh sách file và thư mục loại trừ khi push git
+├── package.json                       # Scripts điều phối khởi chạy toàn bộ cụm phân tán
+├── package-lock.json                  # Lock file dependencies ở thư mục gốc
+└── README.md                          # Tài liệu hướng dẫn chi tiết dự án
 ```
 
 ---
 
-## ⚙️ Yêu Cầu
+## 🏗️ Kiến Trúc Hệ Thống Phân Tán
 
-- **Node.js** >= 18
-- **npm**
-- **Python 3** (tuỳ chọn — chỉ cần nếu dùng Kafka Producer)
-- Tài khoản **NeonDB** (PostgreSQL) đã tạo sẵn database
-- Tài khoản **Aiven Kafka** (tuỳ chọn)
+Hệ thống phân chia dữ liệu theo 2 cấp độ:
+1. **Shared Database (NeonDB Central)**: Lưu trữ metadata hệ thống, danh mục khoa, danh mục môn học toàn trường, sinh viên, tài khoản, đợt đăng ký và log giao dịch toàn cục.
+2. **Node Databases (NeonDB Sharding theo Khoa)**: Mỗi khoa có một cơ sở dữ liệu riêng biệt:
+   - **Node CNTT** (Khoa Công nghệ thông tin)
+   - **Node KT** (Khoa Kinh tế)
+   - **Node CK** (Khoa Cơ khí)
+   Chứa thông tin giảng viên trực thuộc khoa, lớp học phần mở, lịch học phòng học, kết quả đăng ký và Outbox Event.
 
----
-
-## 🔧 Cấu Hình
-
-Toàn bộ hệ thống sử dụng **1 file `.env` duy nhất** ở thư mục gốc `pha_tan/.env`.
-
-1. Copy file mẫu:
-   ```bash
-   cp .env.example .env
-   ```
-
-2. Điền thông tin thật vào `.env`:
-   ```env
-   # --- NeonDB ---
-   SHARED_DB_URL=postgresql://...
-   NODE_CNTT_URL=postgresql://...
-   NODE_KT_URL=postgresql://...
-   NODE_CK_URL=postgresql://...
-
-   # --- Kafka (Aiven) ---
-   KAFKA_BOOTSTRAP_SERVERS=xxx.aivencloud.com:14512
-   KAFKA_USER=avnadmin
-   KAFKA_PASSWORD=your_password
-
-   # --- Services ---
-   AUTH_SERVICE_PORT=3000
-   REGISTRATION_SERVICE_PORT=3001
-   REGISTRATION_SERVICE_URL=http://localhost:3001
-   SESSION_SECRET=your_random_secret
-   ```
-
-> **Lưu ý:** File `.env` chứa credentials nhạy cảm, đã được thêm vào `.gitignore` và **KHÔNG** được push lên git.
-
----
-
-## 🚀 Hướng Dẫn Khởi Chạy
-
-### Bước 1 — Cài đặt dependencies
-
-```bash
-cd auth-service && npm install
-cd ../registration-service && npm install
+```
+                   ┌──────────────────────────────────────────────┐
+                   │          Web Browser / Client                │
+                   └──────────────────────┬───────────────────────┘
+                                          │ HTTP (Port 3000)
+                                          ▼
+                   ┌──────────────────────────────────────────────┐
+                   │       Auth Service & API Gateway             │
+                   │    (Aggregator, Session, Proxy, Static)      │
+                   └──────────────┬────────────────┬──────────────┘
+                                  │                │
+            ┌─────────────────────┘                └────────────────────┐
+            ▼                                                           ▼
+┌───────────────────────┐                               ┌───────────────────────────────┐
+│   Shared Database     │                               │      Registration Cluster     │
+│   (NeonDB PostgreSQL) │                               │  (3 Microservices phân tán)   │
+│                       │                               │                               │
+│ - khoa                │                               │ ┌───────────────────────────┐ │
+│ - sinh_vien           │                               │ │ Node CNTT (Port 3001)     │ │
+│ - tai_khoan           │                               │ ├───────────────────────────┤ │
+│ - dot_dang_ky         │                               │ │ Node KT   (Port 3002)     │ │
+│ - danh_muc_mon_hoc    │                               │ ├───────────────────────────┤ │
+│ - giao_dich_dang_ky   │                               │ │ Node CK   (Port 3003)     │ │
+└───────────────────────┘                               │ └─────────────┬─────────────┘ │
+                                                        └───────────────┼───────────────┘
+                                                                        │ Outbox Pattern
+                                                                        ▼
+                                                        ┌───────────────────────────────┐
+                                                        │         Apache Kafka          │
+                                                        │     (Aiven Cloud Cluster)     │
+                                                        │ - node-cntt-events            │
+                                                        │ - node-kt-events              │
+                                                        │ - node-ck-events              │
+                                                        └───────────────────────────────┘
 ```
 
-### Bước 2 — Khởi tạo dữ liệu (chỉ chạy lần đầu)
+---
+
+## ⚙️ Yêu Cầu Môi Trường
+
+- **Node.js**: Phiên bản `>= 18.x` (khuyến nghị 20.x trở lên)
+- **npm**: Đi kèm với Node.js
+- **NeonDB**: 4 Database PostgreSQL (1 Shared DB + 3 Node DB: CNTT, KT, CK)
+- **Python 3.x** *(tùy chọn)*: Nếu cần sử dụng module phát sự kiện `kafka_client.py`
+
+---
+
+## 🔧 Hướng Dẫn Cấu Hình `.env`
+
+Dự án sử dụng **1 file `.env` duy nhất** đặt tại thư mục gốc `pha_tan/.env`.
+
+Tạo file `.env` từ file mẫu:
+```bash
+cp .env.example .env
+```
+
+Nội dung cấu hình chuẩn:
+
+```env
+# ========================================================
+# CẤU HÌNH NEON DB (PostgreSQL Connection String)
+# ========================================================
+SHARED_DB_URL=postgresql://neondb_owner:<password>@<shared-host>/neondb?sslmode=require
+NODE_CNTT_URL=postgresql://neondb_owner:<password>@<cntt-host>/neondb?sslmode=require
+NODE_KT_URL=postgresql://neondb_owner:<password>@<kt-host>/neondb?sslmode=require
+NODE_CK_URL=postgresql://neondb_owner:<password>@<ck-host>/neondb?sslmode=require
+
+# ========================================================
+# CẤU HÌNH APACHE KAFKA (Aiven Cloud)
+# ========================================================
+KAFKA_BOOTSTRAP_SERVERS=xxxx.aivencloud.com:14512
+KAFKA_USER=avnadmin
+KAFKA_PASSWORD=your_kafka_password
+
+# ========================================================
+# CẤU HÌNH CỔNG VÀ ĐỊA CHỈ NỘI BỘ CHO CÁC SERVICE
+# ========================================================
+AUTH_SERVICE_PORT=3000
+NODE_CNTT_URL_INTERNAL=http://localhost:3001
+NODE_KT_URL_INTERNAL=http://localhost:3002
+NODE_CK_URL_INTERNAL=http://localhost:3003
+SESSION_SECRET=phan_tan_default_session_secret_2026
+```
+
+---
+
+## 🗄️ Khởi Tạo Cơ Sở Dữ Liệu
+
+### Bước 1: Tạo Schema DDL
+Mở tệp [`db.txt`](file:///c:/Users/ACER/OneDrive/Máy tính/pha_tan/db.txt):
+- Copy phần **`SHARED DB SCHEMA`** và thực thi trên Database **Shared DB**.
+- Copy phần **`NODE KHOA SCHEMA (CNTT)`** và thực thi trên Database **Node CNTT**.
+- Copy phần **`NODE KHOA SCHEMA (KT)`** và thực thi trên Database **Node KT**.
+- Copy phần **`NODE KHOA SCHEMA (CK)`** và thực thi trên Database **Node CK**.
+
+### Bước 2: Seed dữ liệu ban đầu
+Từ thư mục gốc `pha_tan`:
 
 ```bash
-# Seed dữ liệu gốc (khoa, sinh viên, tài khoản, danh mục môn học)
+# 1. Nạp dữ liệu vào Shared DB (Khoa, Môn học, Đợt đăng ký, Tài khoản)
 npm run seed
 
-# Tạo bảng lớp học phần & dữ liệu mở lớp HK1 2026-2027
+# 2. Nạp dữ liệu mở lớp học phần & lịch học cho cả 3 node (CNTT, KT, CK)
 npm run init:reg-db
 ```
 
-### Bước 3 — Chạy hệ thống (mở 2 terminal)
+---
 
-**Terminal 1** — Registration Service (port 3001):
+## 🚀 Hướng Dẫn Cài Đặt & Chạy Ứng Dụng
+
+### Bước 1: Cài đặt dependencies
+
+Cài đặt các gói tại thư mục gốc và các service:
 ```bash
-npm run start:reg
+# Cài đặt công cụ điều phối (concurrently, cross-env) tại root
+npm install
+
+# Cài đặt dependencies cho Auth Service
+cd auth-service && npm install && cd ..
+
+# Cài đặt dependencies cho Registration Service
+cd registration-service && npm install && cd ..
 ```
 
-**Terminal 2** — Auth Service & API Gateway (port 3000):
+---
+
+### Bước 2: Khởi chạy hệ thống
+
+Có hai cách để khởi chạy:
+
+#### Cách 1: Khởi chạy toàn bộ hệ thống bằng 1 lệnh duy nhất (Khuyến nghị)
 ```bash
-npm run start:auth
+npm start
 ```
+*Lệnh này sẽ tự động khởi chạy cùng lúc cả 4 tiến trình:*
+- **Auth Service / Gateway**: Port `3000`
+- **Node CNTT Service**: Port `3001`
+- **Node KT Service**: Port `3002`
+- **Node CK Service**: Port `3003`
 
-### Bước 4 — Truy cập
+#### Cách 2: Chạy từng service trong các cửa sổ Terminal riêng biệt
 
-Mở trình duyệt: **http://localhost:3000**
+* **Terminal 1: Khởi chạy 3 Node Registration**
+  ```bash
+  npm run start:reg
+  ```
+  *(Hoặc chạy độc lập từng node: `npm run start:cntt`, `npm run start:kt`, `npm run start:ck`)*
 
----
-
-## 🔑 Tài Khoản Thử Nghiệm
-
-Mật khẩu mặc định cho tất cả: **`123456`**
-
-| Tên đăng nhập | Vai trò      | Khoa   | Ghi chú                              |
-| :------------ | :----------- | :----- | :----------------------------------- |
-| `sv001`       | `SINH_VIEN`  | CNTT   | Thử đăng ký môn, hủy môn, xem lịch  |
-| `sv002`       | `SINH_VIEN`  | KT     | Sinh viên khoa Kinh tế               |
-| `sv003`       | `SINH_VIEN`  | CK     | Sinh viên khoa Cơ khí                |
-| `gv001`       | `GIANG_VIEN` | —      | Giảng viên                           |
-| `admin`       | `ADMIN`      | —      | Xem danh sách toàn bộ tài khoản     |
-
----
-
-## 🏗️ Kiến Trúc Hệ Thống
-
-```
-┌──────────┐       ┌──────────────────────┐       ┌────────────────────────┐
-│ Frontend │──────▶│  Auth Service (3000)  │──────▶│ Registration Svc (3001)│
-│  (HTML)  │       │  - Đăng nhập/xuất     │ proxy │  - Đăng ký học phần    │
-└──────────┘       │  - Session quản lý    │       │  - Hủy đăng ký         │
-                   │  - Reverse Proxy      │       │  - Kiểm tra trùng lịch │
-                   └──────────┬───────────┘       └──────────┬─────────────┘
-                              │                              │
-                   ┌──────────▼───────────┐       ┌──────────▼─────────────┐
-                   │   NeonDB (Shared)     │       │  NeonDB (Node CNTT,   │
-                   │   - khoa, sinh_vien   │       │  KT, CK) — DB phân tán│
-                   │   - tai_khoan         │       │  - lop_hoc_phan       │
-                   │   - danh_muc_mon_hoc  │       │  - dang_ky_hoc_phan   │
-                   └───────────────────────┘       └────────────────────────┘
-                                                             │
-                                                   ┌─────────▼──────────┐
-                                                   │   Apache Kafka     │
-                                                   │   (Aiven Cloud)    │
-                                                   └────────────────────┘
-```
+* **Terminal 2: Khởi chạy Auth Service & API Gateway**
+  ```bash
+  npm run start:auth
+  ```
 
 ---
 
-## 📜 npm Scripts (chạy từ thư mục gốc)
+### Bước 3: Truy cập hệ thống
 
-| Lệnh                | Mô tả                                      |
-| :------------------- | :------------------------------------------ |
-| `npm run start:auth` | Chạy Auth Service & Gateway (port 3000)     |
-| `npm run start:reg`  | Chạy Registration Service (port 3001)       |
-| `npm run dev:auth`   | Chạy Auth Service ở chế độ dev (auto-reload)|
-| `npm run dev:reg`    | Chạy Reg Service ở chế độ dev (auto-reload) |
-| `npm run seed`       | Seed dữ liệu gốc vào Shared DB             |
-| `npm run init:reg-db`| Tạo bảng & data mẫu cho Registration       |
+Mở trình duyệt web và truy cập địa chỉ:
+👉 **`http://localhost:3000`**
 
 ---
 
-## 📝 API Endpoints
+## 🔑 Danh Sách Tài Khoản Thử Nghiệm
 
-### Auth Service (port 3000)
+Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 
-| Method | Endpoint         | Mô tả                  | Auth |
-| :----- | :--------------- | :---------------------- | :--- |
-| POST   | `/api/login`     | Đăng nhập               | ❌   |
-| POST   | `/api/logout`    | Đăng xuất               | ✅   |
-| GET    | `/api/me`        | Lấy thông tin user      | ✅   |
-| GET    | `/api/accounts`  | Danh sách tài khoản     | ADMIN|
-| GET    | `/api/khoa`      | Danh sách khoa          | ✅   |
+| Tên đăng nhập | Vai trò | Khoa trực thuộc | Quyền hạn & Chức năng thử nghiệm |
+| :--- | :--- | :--- | :--- |
+| **`sv001`** | `SINH_VIEN` | CNTT | Đăng ký/hủy môn học khoa CNTT, xem thời khóa biểu, kiểm tra trùng lịch |
+| **`sv002`** | `SINH_VIEN` | KT | Đăng ký/hủy môn học khoa Kinh tế |
+| **`sv003`** | `SINH_VIEN` | CK | Đăng ký/hủy môn học khoa Cơ khí |
+| **`admin`** | `ADMIN` | Hệ thống | Xem danh sách người dùng toàn hệ thống, kiểm tra node health |
 
-### Registration Service (proxy qua port 3000)
+---
 
-| Method | Endpoint                          | Mô tả                     | Auth |
-| :----- | :-------------------------------- | :------------------------- | :--- |
-| GET    | `/api/registration/periods`       | Danh sách đợt đăng ký      | ✅   |
-| GET    | `/api/registration/courses`       | Danh mục môn học           | ✅   |
-| GET    | `/api/registration/classes`       | Danh sách lớp học phần     | ✅   |
-| POST   | `/api/registration/register`      | Đăng ký lớp học phần       | ✅   |
-| POST   | `/api/registration/cancel`        | Hủy đăng ký                | ✅   |
-| GET    | `/api/registration/my-classes`    | Lớp đã đăng ký của SV      | ✅   |
+## 📋 Danh Sách npm Scripts Trong `package.json`
+
+| Lệnh | Chức năng |
+| :--- | :--- |
+| `npm start` | Chạy đồng thời Auth Service (3000) và toàn bộ 3 Node (3001, 3002, 3003) |
+| `npm run start:auth` | Khởi chạy Auth Service & Gateway tại port 3000 |
+| `npm run start:reg` | Khởi chạy cùng lúc 3 Node phân tán (CNTT, KT, CK) qua concurrently |
+| `npm run start:cntt` | Khởi chạy node CNTT (Port 3001) |
+| `npm run start:kt` | Khởi chạy node KT (Port 3002) |
+| `npm run start:ck` | Khởi chạy node CK (Port 3003) |
+| `npm run dev` | Chạy toàn bộ hệ thống dưới chế độ auto-reload (`--watch`) |
+| `npm run seed` | Chạy `seed.js` để nạp dữ liệu nền tảng vào Shared DB |
+| `npm run init:reg-db`| Chạy `registration-service/init-db.js` nạp dữ liệu mẫu cho cả 3 node |
+
+---
+
+## 🌐 Danh Mục API Endpoints
+
+### 1. Xác thực & Tài khoản (Auth Service - Port 3000)
+- `POST /api/login`: Đăng nhập với `{ username, password }`
+- `POST /api/logout`: Đăng xuất và xóa session
+- `GET  /api/me`: Lấy thông tin tài khoản và sinh viên đang đăng nhập
+- `GET  /api/accounts`: Danh sách tất cả tài khoản *(Yêu cầu ADMIN)*
+- `GET  /api/khoa`: Danh sách các khoa đang hoạt động
+- `GET  /api/health`: Kiểm tra trạng thái kết nối tới 4 cơ sở dữ liệu
+
+### 2. Đăng Ký Học Phần (Gateway tổng hợp từ các Node)
+- `GET  /api/registration/periods`: Danh sách đợt đăng ký tín chỉ từ Shared DB
+- `GET  /api/registration/courses`: Danh mục môn học từ Shared DB
+- `GET  /api/registration/classes`: Lấy danh sách lớp học phần đang mở (tổng hợp đồng thời từ 3 Node)
+- `POST /api/registration/register`: Đăng ký lớp học phần (xử lý ACID transaction, khóa hàng FOR UPDATE, kiểm tra trùng lịch và ghi nhận sự kiện)
+- `POST /api/registration/cancel`: Hủy đăng ký lớp học phần và hoàn lại sĩ số
+- `GET  /api/registration/my-classes`: Xem danh sách các lớp học phần sinh viên đã đăng ký thành công

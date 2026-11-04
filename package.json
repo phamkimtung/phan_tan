@@ -4,11 +4,19 @@
   "description": "Hệ thống Đăng Ký Học Phần Phân Tán (Microservices Architecture)",
   "scripts": {
     "start:auth": "node auth-service/server.js",
-    "start:reg": "node registration-service/server.js",
+    "start:cntt": "cross-env NODE_NAME=CNTT PORT=3001 node registration-service/server.js",
+    "start:kt": "cross-env NODE_NAME=KT PORT=3002 node registration-service/server.js",
+    "start:ck": "cross-env NODE_NAME=CK PORT=3003 node registration-service/server.js",
+    "start:reg": "concurrently \"npm run start:cntt\" \"npm run start:kt\" \"npm run start:ck\"",
+    "start": "concurrently \"npm run start:auth\" \"npm run start:reg\"",
     "dev:auth": "node --watch auth-service/server.js",
-    "dev:reg": "node --watch registration-service/server.js",
+    "dev:cntt": "cross-env NODE_NAME=CNTT PORT=3001 node --watch registration-service/server.js",
+    "dev:kt": "cross-env NODE_NAME=KT PORT=3002 node --watch registration-service/server.js",
+    "dev:ck": "cross-env NODE_NAME=CK PORT=3003 node --watch registration-service/server.js",
+    "dev:reg": "concurrently \"npm run dev:cntt\" \"npm run dev:kt\" \"npm run dev:ck\"",
+    "dev": "concurrently \"npm run dev:auth\" \"npm run dev:reg\"",
     "seed": "node seed.js",
-    "init:reg-db": "node registration-service/init-db.js"
+    "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js"
   },
   "keywords": [
     "microservices",
@@ -18,5 +26,9 @@
     "neon"
   ],
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "devDependencies": {
+    "concurrently": "^10.0.6",
+    "cross-env": "^10.1.0"
+  }
 }

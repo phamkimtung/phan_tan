@@ -1,120 +1,324 @@
-// server.js — Auth Service & API Gateway
+// auth-service/server.js — Auth Service & API Gateway & Aggregator
 const path = require('path');
 const dotenv = require('dotenv');
-
-// ====== TẢI BIẾN MÔI TRƯỜNG TỪ FILE .env GỐC (pha_tan/.env) ======
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
 if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = 'phan_tan_default_session_secret_2026';
 }
 
-const fs = require('fs');
 const express = require('express');
 const session = require('express-session');
 const { pools } = require('./config/db');
 
-// Import routes
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
 
 const app = express();
 
-// ====== MIDDLEWARES ======
+// ==================== MIDDLEWARES ====================
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Phục vụ thư mục static frontend (frontend/)
 const publicPath = path.join(__dirname, '../frontend');
 app.use(express.static(publicPath));
 
-// Session cookie
 app.use(session({
     secret: process.env.SESSION_SECRET,
     resave: false,
     saveUninitialized: false,
-    cookie: {
-        httpOnly: true,
-        maxAge: 24 * 60 * 60 * 1000, // 1 ngày
-    },
+    cookie: { httpOnly: true, maxAge: 24 * 60 * 60 * 1000 },
 }));
 
-// ====== ĐIỀU HƯỚNG TRANG CHỦ ======
+// ==================== ĐIỀU HƯỚNG GỐC ====================
 app.get('/', (req, res) => {
-    if (req.session && req.session.user) {
-        return res.redirect('/dashboard.html');
-    }
+    if (req.session?.user) return res.redirect('/dashboard.html');
     res.redirect('/login.html');
 });
 
-// ====== ĐĂNG KÝ CÁC ROUTE API ======
-// Hỗ trợ cả tiền tố /api và /api/auth, /api/users
+// ==================== ROUTE AUTH / USER ====================
 app.use('/api', authRoutes);
 app.use('/api/auth', authRoutes);
-
 app.use('/api', userRoutes);
 app.use('/api/users', userRoutes);
 
-// ====== REVERSE PROXY TỚI REGISTRATION MICROSERVICE (PORT 3001) ======
-const REGISTRATION_SERVICE_URL = process.env.REGISTRATION_SERVICE_URL || 'http://localhost:3001';
+// ==================== CẤU HÌNH 3 NODE ====================
+const NODE_CONFIG = {
+    CNTT: process.env.NODE_CNTT_URL_INTERNAL || 'http://localhost:3001',
+    KT: process.env.NODE_KT_URL_INTERNAL || 'http://localhost:3002',
+    CK: process.env.NODE_CK_URL_INTERNAL || 'http://localhost:3003',
+};
 
-app.use('/api/registration', async (req, res) => {
+// Đường dẫn mà registration-service mount router.
+// Nếu node của bạn mount ở path khác (vd '/internal'), đổi đúng 1 chỗ này.
+const REG_PATH = '/api/registration';
+
+async function fetchNode(nodeName, endpoint, options = {}) {
+    const url = `${NODE_CONFIG[nodeName]}${endpoint}`;
+    const res = await fetch(url, options);
+    if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        const err = new Error(errBody.error || `Node ${nodeName} trả về ${res.status}`);
+        err.status = res.status;
+        throw err;
+    }
+    return res.json();
+}
+
+// Chuẩn hoá response: node có thể trả [...] hoặc { data: [...] }
+function normalizeArray(payload) {
+    if (Array.isArray(payload)) return payload;
+    if (payload && Array.isArray(payload.data)) return payload.data;
+    return [];
+}
+
+// Middleware kiểm tra đăng nhập
+const requireAuth = (req, res, next) => {
+    if (!req.session?.user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+    next();
+};
+
+// Helper: kiểm tra trùng lịch
+function findOverlap(existingLichHoc, newLichHoc) {
+    for (const sNew of newLichHoc || []) {
+        for (const sOld of existingLichHoc || []) {
+            if (sNew.thu === sOld.thu &&
+                sNew.tiet_bat_dau <= sOld.tiet_ket_thuc &&
+                sNew.tiet_ket_thuc >= sOld.tiet_bat_dau) {
+                return { sNew, sOld };
+            }
+        }
+    }
+    return null;
+}
+
+// ==================== 1. ĐỢT ĐĂNG KÝ (Shared DB) ====================
+app.get('/api/registration/periods', requireAuth, async (req, res) => {
     try {
-        const targetUrl = `${REGISTRATION_SERVICE_URL}/api/registration${req.url}`;
-        const headers = {
-            'Content-Type': 'application/json',
-        };
-
-        // Chuyển tiếp ngữ cảnh phiên đăng nhập qua Header sang Microservice
-        if (req.session && req.session.user) {
-            if (req.session.user.ma_sv) headers['x-user-ma-sv'] = req.session.user.ma_sv;
-            if (req.session.user.vai_tro) headers['x-user-role'] = req.session.user.vai_tro;
-            if (req.session.user.ma_tk) headers['x-user-id'] = String(req.session.user.ma_tk);
-        }
-
-        const fetchOptions = {
-            method: req.method,
-            headers,
-        };
-
-        if (req.method !== 'GET' && req.method !== 'HEAD' && Object.keys(req.body || {}).length > 0) {
-            fetchOptions.body = JSON.stringify(req.body);
-        }
-
-        const microRes = await fetch(targetUrl, fetchOptions);
-        const data = await microRes.json().catch(() => ({}));
-        return res.status(microRes.status).json(data);
+        const result = await pools.shared.query(`
+            SELECT id, hoc_ky, nam_hoc, thoi_gian_bat_dau, thoi_gian_ket_thuc, trang_thai, ghi_chu
+            FROM dot_dang_ky
+            ORDER BY id DESC
+        `);
+        res.json(result.rows);
     } catch (err) {
-        console.error('[Gateway -> RegistrationService Error]', err.message);
-        return res.status(503).json({
-            error: 'Không thể kết nối tới Registration Microservice (port 3001). Vui lòng khởi động service này trước.',
-            detail: err.message
-        });
+        res.status(500).json({ error: err.message });
     }
 });
 
-// ====== HEALTH CHECK 4 DATABASE ======
+// ==================== 2. MÔN HỌC (Shared DB) ====================
+app.get('/api/registration/courses', requireAuth, async (req, res) => {
+    try {
+        const { ma_khoa } = req.query;
+        let sql = `
+            SELECT d.ma_mon, d.ten_mon, d.so_tin_chi, d.ma_khoa, k.ten_khoa
+            FROM danh_muc_mon_hoc d
+            LEFT JOIN khoa k ON d.ma_khoa = k.ma_khoa
+            WHERE d.trang_thai = 'ACTIVE'
+        `;
+        const params = [];
+        if (ma_khoa) {
+            params.push(ma_khoa.toUpperCase());
+            sql += ` AND d.ma_khoa = $1`;
+        }
+        sql += ` ORDER BY d.ma_mon`;
+        const result = await pools.shared.query(sql, params);
+        res.json(result.rows);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ==================== 3. AGGREGATOR: LỚP TỪ 3 NODE ====================
+app.get('/api/registration/classes', requireAuth, async (req, res) => {
+    try {
+        const { ma_khoa } = req.query;
+        const nodes = ma_khoa ? [ma_khoa.toUpperCase()] : Object.keys(NODE_CONFIG);
+
+        const promises = nodes.map(node =>
+            fetchNode(node, `${REG_PATH}/classes`)
+                .then(r => ({ ok: true, data: normalizeArray(r), node }))
+                .catch(e => ({ ok: false, data: [], node, error: e.message }))
+        );
+        const results = await Promise.all(promises);
+
+        const failures = results.filter(r => !r.ok);
+        if (failures.length) {
+            console.warn('[Aggregator/classes] Node fail:',
+                failures.map(f => `${f.node}: ${f.error}`).join(' | '));
+        }
+
+        const all = results.flatMap(r => r.data);
+        res.json(all);
+    } catch (err) {
+        res.status(500).json({ error: 'Lỗi Aggregator: ' + err.message });
+    }
+});
+
+// ==================== 4. AGGREGATOR: LỚP SV ĐÃ ĐĂNG KÝ ====================
+app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
+    const maSv = req.session.user.ma_sv;
+    if (!maSv) return res.json([]);
+
+    try {
+        const promises = Object.keys(NODE_CONFIG).map(node =>
+            fetchNode(
+                node,
+                `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
+                { headers: { 'x-user-ma-sv': maSv } }
+            )
+                .then(r => ({ ok: true, data: normalizeArray(r), node }))
+                .catch(e => ({ ok: false, data: [], node, error: e.message }))
+        );
+        const results = await Promise.all(promises);
+
+        const failures = results.filter(r => !r.ok);
+        if (failures.length) {
+            console.warn('[Aggregator/my-classes] Node fail:',
+                failures.map(f => `${f.node}: ${f.error}`).join(' | '));
+        }
+
+        const all = results.flatMap(r => r.data);
+        res.json(all);
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// ==================== 5. ROUTER: ĐĂNG KÝ ====================
+app.post('/api/registration/register', requireAuth, async (req, res) => {
+    const ma_lop = req.body.ma_lop || req.body.ma_lhp;
+    const maSv = req.session.user.ma_sv;
+
+    if (!ma_lop) return res.status(400).json({ error: 'Thiếu mã lớp.' });
+    if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
+
+    try {
+        // A. Lấy lớp đã đăng ký (check trùng lịch)
+        const myResults = await Promise.all(
+            Object.keys(NODE_CONFIG).map(node =>
+                fetchNode(node, `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
+                    { headers: { 'x-user-ma-sv': maSv } })
+                    .then(normalizeArray)
+                    .catch(() => [])
+            )
+        );
+        const allMy = myResults.flat();
+
+        // B. Lấy toàn bộ lớp để tìm lớp đích
+        const allResults = await Promise.all(
+            Object.keys(NODE_CONFIG).map(node =>
+                fetchNode(node, `${REG_PATH}/classes`)
+                    .then(normalizeArray)
+                    .catch(() => [])
+            )
+        );
+        const allClasses = allResults.flat();
+
+        const target = allClasses.find(c => c.ma_lop === ma_lop);
+        if (!target) return res.status(404).json({ error: 'Lớp không tồn tại.' });
+
+        // C. Kiểm tra trùng lịch
+        for (const existing of allMy) {
+            const overlap = findOverlap(existing.lich_hoc, target.lich_hoc);
+            if (overlap) {
+                return res.status(400).json({
+                    error: `Trùng lịch: Thứ ${overlap.sNew.thu} tiết `
+                        + `${overlap.sNew.tiet_bat_dau}-${overlap.sNew.tiet_ket_thuc} `
+                        + `với lớp ${existing.ma_lop} (${existing.ten_mon || existing.ma_mon}).`
+                });
+            }
+        }
+
+        // D. Gọi node đích
+        const targetNode = (target.ma_khoa || '').toUpperCase();
+        if (!NODE_CONFIG[targetNode]) {
+            return res.status(500).json({ error: `Không tìm thấy node cho khoa ${target.ma_khoa}` });
+        }
+
+        const result = await fetchNode(targetNode, `${REG_PATH}/register`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-user-ma-sv': maSv,
+            },
+            body: JSON.stringify({ ma_lop }),
+        });
+        return res.json(result);
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        return res.status(500).json({ error: 'Lỗi Router Đăng ký: ' + err.message });
+    }
+});
+
+// ==================== 6. ROUTER: HỦY ====================
+app.post('/api/registration/cancel', requireAuth, async (req, res) => {
+    const ma_lop = req.body.ma_lop || req.body.ma_lhp;
+    const maSv = req.session.user.ma_sv;
+
+    if (!ma_lop) return res.status(400).json({ error: 'Thiếu mã lớp.' });
+    if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
+
+    try {
+        const allResults = await Promise.all(
+            Object.keys(NODE_CONFIG).map(node =>
+                fetchNode(node, `${REG_PATH}/classes`)
+                    .then(normalizeArray)
+                    .catch(() => [])
+            )
+        );
+        const allClasses = allResults.flat();
+
+        const target = allClasses.find(c => c.ma_lop === ma_lop);
+        if (!target) return res.status(404).json({ error: 'Không tìm thấy lớp.' });
+
+        const targetNode = (target.ma_khoa || '').toUpperCase();
+        if (!NODE_CONFIG[targetNode]) {
+            return res.status(500).json({ error: `Không tìm thấy node cho khoa ${target.ma_khoa}` });
+        }
+
+        const result = await fetchNode(targetNode, `${REG_PATH}/cancel`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-user-ma-sv': maSv,
+            },
+            body: JSON.stringify({ ma_lop }),
+        });
+        return res.json(result);
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        return res.status(500).json({ error: 'Lỗi Router Hủy: ' + err.message });
+    }
+});
+
+// ==================== 7. HEALTH CHECK ====================
 app.get('/api/health', async (req, res) => {
     const out = {};
     for (const [name, pool] of Object.entries(pools)) {
-        if (!pool) {
-            out[name] = 'not configured';
-            continue;
-        }
+        if (!pool) { out[name] = 'not configured'; continue; }
+        try { await pool.query('SELECT 1'); out[name] = 'ok'; }
+        catch (e) { out[name] = 'fail: ' + e.message; }
+    }
+
+    out.nodes = {};
+    for (const node of Object.keys(NODE_CONFIG)) {
         try {
-            await pool.query('SELECT 1');
-            out[name] = 'ok';
+            const r = await fetch(`${NODE_CONFIG[node]}${REG_PATH}/classes`, {
+                signal: AbortSignal.timeout(3000),
+            });
+            out.nodes[node] = r.ok ? 'ok' : `fail: ${r.status}`;
         } catch (e) {
-            out[name] = 'fail: ' + e.message;
+            out.nodes[node] = 'fail: ' + e.message;
         }
     }
     res.json(out);
 });
 
-// ====== KHỞI CHẠY SERVER ======
+// ==================== KHỞI CHẠY ====================
 const PORT = process.env.AUTH_SERVICE_PORT || 3000;
 app.listen(PORT, () => {
-    console.log(`🚀 Auth Service đang chạy tại: http://localhost:${PORT}`);
-    console.log(`📁 Static files từ: ${publicPath}`);
-    console.log(`🔗 Shared DB: ${process.env.SHARED_DB_URL ? process.env.SHARED_DB_URL.split('@')[1]?.split('/')[0] : 'chưa cấu hình'}`);
+    console.log(`🚀 Auth Service & Gateway: http://localhost:${PORT}`);
+    console.log(`🔗 Nodes:`);
+    Object.entries(NODE_CONFIG).forEach(([k, v]) => console.log(`   - ${k}: ${v}${REG_PATH}`));
 });

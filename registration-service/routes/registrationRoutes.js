@@ -1,28 +1,15 @@
 // registration-service/routes/registrationRoutes.js
 const express = require('express');
 const router = express.Router();
-const registrationController = require('../controllers/registrationController');
-const { extractUser, requireStudent } = require('../middlewares/authHeader');
+const c = require('../controllers/registrationController');
 
-// Áp dụng middleware trích xuất user cho tất cả route
-router.use(extractUser);
+// Map đúng tên hàm trong controller (không có getClasses/getCourses/...)
+router.get('/classes', c.getInternalClasses);
+router.get('/my-classes', c.getInternalMyClasses);
+router.post('/register', c.internalRegister);
+router.post('/cancel', c.internalCancel);
 
-// 1. Danh sách đợt đăng ký
-router.get('/periods', registrationController.getRegistrationPeriods);
-
-// 2. Danh mục môn học mở
-router.get('/courses', registrationController.getCourses);
-
-// 3. Danh sách lớp học phần
-router.get('/classes', registrationController.getClasses);
-
-// 4. Đăng ký học phần (cần mã SV)
-router.post('/register', requireStudent, registrationController.registerCourse);
-
-// 5. Danh sách lớp học phần của sinh viên đã đăng ký
-router.get('/my-classes', requireStudent, registrationController.getMyClasses);
-
-// 6. Hủy đăng ký học phần (cần mã SV)
-router.post('/cancel', requireStudent, registrationController.cancelRegistration);
+// KHÔNG có /periods và /courses ở node — đó là endpoint của Shared DB
+// (gateway tự query Shared DB, không qua node)
 
 module.exports = router;
