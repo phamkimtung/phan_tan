@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Lịch học — XLink</title>
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body class="dashboard-page">
+    <div class="app-shell">
+        <aside class="sidebar">
+            <a class="brand" href="/dashboard.html" aria-label="XLink — Trang chủ">
+                <span class="brand-mark">X</span>
+                <span>XLink<small>CỔNG SINH VIÊN</small></span>
+            </a>
+            <nav class="side-nav" aria-label="Điều hướng chính">
+                <p class="nav-caption">CỔNG THÔNG TIN SINH VIÊN</p>
+                <a class="nav-link" href="/dashboard.html"><span class="nav-icon">▤</span>Thông tin cá nhân</a>
+                <a class="nav-link" href="/registration.html"><span class="nav-icon">✎</span>Đăng ký tín chỉ</a>
+                <a class="nav-link active" href="/schedule.html"><span class="nav-icon">☷</span>Lịch học</a>
+            </nav>
+            <div class="sidebar-footer">XLink · Hệ thống đăng ký học phần</div>
+        </aside>
+
+        <div class="workspace">
+            <header class="topbar">
+                <div class="topbar-context"><span class="topbar-dot"></span>XLINK · LỊCH HỌC</div>
+                <div class="topbar-user">
+                    <span class="avatar">SV</span>
+                    <span id="who">...</span>
+                    <button id="btnLogout" class="btn btn-danger">Đăng xuất</button>
+                </div>
+            </header>
+
+            <main class="dashboard-content">
+                <section class="page-heading">
+                    <div>
+                        <p class="eyebrow">THỜI KHÓA BIỂU</p>
+                        <h1>Lịch học của tôi</h1>
+                        <p class="page-description">Chỉ xem lịch các học phần đã đăng ký. Muốn thay đổi, hãy vào trang Đăng ký tín chỉ.</p>
+                    </div>
+                </section>
+
+                <div id="studentRegistrationBox" class="registration-content" style="display: none;">
+                    <section class="registration-banner">
+                        <div class="banner-icon" aria-hidden="true">☷</div>
+                        <div class="banner-copy">
+                            <p class="eyebrow">HỌC KỲ HIỆN TẠI</p>
+                            <h2>Lớp học phần đã đăng ký</h2>
+                            <p>Thời khóa biểu được cập nhật theo đăng ký của bạn.</p>
+                        </div>
+                        <div id="registrationPeriodBadge" class="period-badge"></div>
+                    </section>
+
+                    <div id="registrationAlert" class="registration-alert" style="display: none;"></div>
+
+                    <section class="data-panel" id="registeredClassesPanel">
+                        <div class="section-heading">
+                            <div>
+                                <p class="eyebrow">THỜI KHÓA BIỂU</p>
+                                <h2>Lịch học đã đăng ký</h2>
+                            </div>
+                            <span id="registeredCountBadge" class="badge badge-active">0 lớp</span>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Mã lớp học phần</th>
+                                        <th>Tên học phần</th>
+                                        <th>Số tín chỉ</th>
+                                        <th>Lịch học</th>
+                                        <th>Phòng</th>
+                                        <th>Giảng viên</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="myClassesTableBody">
+                                    <tr><td colspan="6" class="empty-cell">Đang tải lịch học...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <script src="/js/dashboard.js"></script>
+</body>
+</html>

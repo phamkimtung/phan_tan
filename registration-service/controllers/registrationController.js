@@ -49,7 +49,7 @@ async function getInternalClasses(req, res) {
 }
 
 // ============================================================
-// 2. Lấy các lớp SV đã đăng ký (CONFIRMED) tại node này
+// 2. Lấy các lớp SV đang giữ chỗ hoặc đã xác nhận tại node này
 // GET /internal/my-classes?ma_sv=...
 // ============================================================
 async function getInternalMyClasses(req, res) {
@@ -86,7 +86,7 @@ async function getInternalMyClasses(req, res) {
             JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
             LEFT JOIN mon_hoc    m ON m.ma_mon = l.ma_mon
             LEFT JOIN giang_vien g ON g.ma_gv = l.ma_gv
-            WHERE dk.ma_sv = $1 AND dk.trang_thai = 'CONFIRMED'
+            WHERE dk.ma_sv = $1 AND dk.trang_thai IN ('PENDING','CONFIRMED')
             ORDER BY dk.thoi_gian_dang_ky DESC
         `, [maSv]);
         res.json({ node: NODE_NAME, data: result.rows });
@@ -166,25 +166,25 @@ async function internalRegister(req, res) {
             return res.status(400).json({ error: 'Lớp đã hết chỗ hoặc đã đóng.' });
         }
 
-        // Ghi đăng ký
+        // Ghi slot đang giữ; hoàn tất đăng ký bằng thao tác xác nhận hàng loạt.
         await client.query(`
             INSERT INTO dang_ky_hoc_phan
-                (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai)
-            VALUES ($1, $2, $3, $4, $5, 'CONFIRMED')
+                (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai, han_giu_cho)
+            VALUES ($1, $2, $3, $4, $5, 'PENDING', NULL)
         `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
 
         // Outbox event (cùng transaction)
         await client.query(`
             INSERT INTO outbox_event
                 (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-            VALUES ('DANG_KY', $1, 'REG_CONFIRMED', $2::jsonb, 'PENDING')
+            VALUES ('DANG_KY', $1, 'REG_HELD', $2::jsonb, 'PENDING')
         `, [maGd, JSON.stringify({ ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME })]);
 
         await client.query('COMMIT');
 
         // Bắn Kafka (fire-and-forget, không block response)
         sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
-            event_type: 'COURSE_REGISTERED',
+            event_type: 'COURSE_HELD',
             ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME,
             timestamp: new Date().toISOString(),
         }).catch(e => console.error('[Kafka]', e.message));
@@ -192,7 +192,8 @@ async function internalRegister(req, res) {
         return res.json({
             ok: true,
             ma_gd: maGd,
-            message: `Đăng ký thành công lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
+            trang_thai: 'PENDING',
+            message: `Đã giữ chỗ lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
         });
     } catch (err) {
         await client.query('ROLLBACK');
@@ -204,7 +205,74 @@ async function internalRegister(req, res) {
 }
 
 // ============================================================
-// 4. Hủy đăng ký (idempotent, hoàn slot đúng 1 lần)
+// 4. Xác nhận tất cả slot đang giữ trên node này trong một transaction
+// POST /confirm-batch  body: { ma_lop: [] }
+// ============================================================
+async function internalConfirmBatch(req, res) {
+    const maSv = req.headers['x-user-ma-sv'] || req.body.ma_sv;
+    const maLops = Array.isArray(req.body.ma_lop) ? [...new Set(req.body.ma_lop)] : [];
+    if (!maSv || maLops.length === 0 || maLops.some(maLop => typeof maLop !== 'string')) {
+        return res.status(400).json({ error: 'Thiếu mã SV hoặc danh sách lớp cần xác nhận.' });
+    }
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const registrations = await client.query(`
+            SELECT ma_gd, ma_lop, trang_thai
+            FROM dang_ky_hoc_phan
+            WHERE ma_sv = $1 AND ma_lop = ANY($2::varchar[])
+              AND trang_thai IN ('PENDING','CONFIRMED')
+            FOR UPDATE
+        `, [maSv, maLops]);
+
+        if (registrations.rowCount !== maLops.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Một hoặc nhiều lớp không có slot đang giữ để xác nhận.' });
+        }
+
+        const pending = registrations.rows.filter(row => row.trang_thai === 'PENDING');
+        for (const row of pending) {
+            await client.query(`
+                UPDATE dang_ky_hoc_phan
+                SET trang_thai = 'CONFIRMED', han_giu_cho = NULL
+                WHERE ma_gd = $1
+            `, [row.ma_gd]);
+            await client.query(`
+                INSERT INTO outbox_event
+                    (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+                VALUES ('DANG_KY', $1, 'REG_CONFIRMED', $2::jsonb, 'PENDING')
+            `, [row.ma_gd, JSON.stringify({
+                ma_gd: row.ma_gd, ma_sv: maSv, ma_lop: row.ma_lop, node: NODE_NAME,
+            })]);
+        }
+
+        await client.query('COMMIT');
+        for (const row of pending) {
+            sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
+                event_type: 'COURSE_REGISTERED',
+                ma_gd: row.ma_gd, ma_sv: maSv, ma_lop: row.ma_lop, node: NODE_NAME,
+                timestamp: new Date().toISOString(),
+            }).catch(e => console.error('[Kafka]', e.message));
+        }
+
+        return res.json({
+            ok: true,
+            trang_thai: 'CONFIRMED',
+            ma_lop: maLops,
+            message: `Đã xác nhận ${pending.length} lớp tại khoa ${NODE_NAME}.`,
+        });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[internalConfirmBatch]', err);
+        return res.status(500).json({ error: 'Lỗi xác nhận đăng ký: ' + err.message });
+    } finally {
+        client.release();
+    }
+}
+
+// ============================================================
+// 5. Hủy đăng ký (idempotent, hoàn slot đúng 1 lần)
 // POST /internal/cancel  body: { ma_lop }
 // ============================================================
 async function internalCancel(req, res) {
@@ -275,5 +343,6 @@ module.exports = {
     getInternalClasses,
     getInternalMyClasses,
     internalRegister,
+    internalConfirmBatch,
     internalCancel,
 };

@@ -72,6 +72,28 @@ function normalizeArray(payload) {
     return [];
 }
 
+async function syncSharedRegistrations(maSv, registrations, status = null) {
+    for (const registration of registrations) {
+        const registrationStatus = status || registration.trang_thai;
+        if (!['PENDING', 'CONFIRMED', 'CANCELLED'].includes(registrationStatus)) continue;
+
+        await pools.shared.query(`
+            INSERT INTO dang_ky_hoc_phan
+                (ma_sv, ma_lhp, ma_mon, ngay_dang_ky, trang_thai)
+            VALUES ($1, $2, $3, COALESCE($4, CURRENT_TIMESTAMP), $5)
+            ON CONFLICT (ma_sv, ma_lhp) DO UPDATE
+            SET ma_mon = EXCLUDED.ma_mon,
+                trang_thai = EXCLUDED.trang_thai
+        `, [
+            maSv,
+            registration.ma_lop,
+            registration.ma_mon,
+            registration.thoi_gian_dang_ky,
+            registrationStatus,
+        ]);
+    }
+}
+
 // Middleware kiểm tra đăng nhập
 const requireAuth = (req, res, next) => {
     if (!req.session?.user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
@@ -179,8 +201,10 @@ app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
         }
 
         const all = results.flatMap(r => r.data);
+        await syncSharedRegistrations(maSv, all);
         res.json(all);
     } catch (err) {
+        console.error('[Aggregator/my-classes shared DB sync]', err);
         res.status(500).json({ error: err.message });
     }
 });
@@ -244,6 +268,27 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
             },
             body: JSON.stringify({ ma_lop }),
         });
+        try {
+            await syncSharedRegistrations(maSv, [{
+                ma_lop,
+                ma_mon: target.ma_mon,
+                trang_thai: 'PENDING',
+            }]);
+        } catch (sharedDbError) {
+            try {
+                await fetchNode(targetNode, `${REG_PATH}/cancel`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-user-ma-sv': maSv,
+                    },
+                    body: JSON.stringify({ ma_lop }),
+                });
+            } catch (rollbackError) {
+                console.error('[Registration hold compensation failed]', rollbackError);
+            }
+            throw sharedDbError;
+        }
         return res.json(result);
     } catch (err) {
         if (err.status) return res.status(err.status).json({ error: err.message });
@@ -251,7 +296,72 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
     }
 });
 
-// ==================== 6. ROUTER: HỦY ====================
+// ==================== 6. ROUTER: XÁC NHẬN TẤT CẢ SLOT ĐANG GIỮ ====================
+app.post('/api/registration/confirm-all', requireAuth, async (req, res) => {
+    const maSv = req.session.user.ma_sv;
+    const confirmed = [];
+
+    if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
+
+    try {
+        const registrationsByNode = await Promise.all(
+            Object.keys(NODE_CONFIG).map(async node => {
+                const result = await fetchNode(
+                    node,
+                    `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
+                    { headers: { 'x-user-ma-sv': maSv } }
+                );
+                return {
+                    node,
+                    pending: normalizeArray(result)
+                        .filter(registration => registration.trang_thai === 'PENDING'),
+                };
+            })
+        );
+        const pendingByNode = registrationsByNode.filter(item => item.pending.length > 0);
+
+        if (pendingByNode.length === 0) {
+            return res.status(400).json({ error: 'Bạn chưa có học phần nào đang giữ chỗ.' });
+        }
+
+        for (const { node, pending } of pendingByNode) {
+            const maLops = pending.map(registration => registration.ma_lop);
+            await fetchNode(node, `${REG_PATH}/confirm-batch`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-user-ma-sv': maSv,
+                },
+                body: JSON.stringify({ ma_lop: maLops }),
+            });
+            confirmed.push(...pending);
+        }
+
+        await syncSharedRegistrations(maSv, confirmed, 'CONFIRMED');
+        return res.json({
+            ok: true,
+            trang_thai: 'CONFIRMED',
+            ma_lop: confirmed.map(registration => registration.ma_lop),
+            message: `Đã hoàn tất đăng ký ${confirmed.length} học phần.`,
+        });
+    } catch (err) {
+        if (confirmed.length > 0) {
+            try {
+                await syncSharedRegistrations(maSv, confirmed, 'CONFIRMED');
+            } catch (syncError) {
+                console.error('[Confirm-all shared DB sync failed]', syncError);
+            }
+            return res.status(err.status || 500).json({
+                error: `Đã xác nhận một phần (${confirmed.map(reg => reg.ma_lop).join(', ')}); phần còn lại chưa hoàn tất. ${err.message}`,
+                ma_lop_da_xac_nhan: confirmed.map(registration => registration.ma_lop),
+            });
+        }
+        if (err.status) return res.status(err.status).json({ error: err.message });
+        return res.status(500).json({ error: 'Lỗi xác nhận đăng ký: ' + err.message });
+    }
+});
+
+// ==================== 7. ROUTER: HỦY ====================
 app.post('/api/registration/cancel', requireAuth, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
@@ -285,6 +395,11 @@ app.post('/api/registration/cancel', requireAuth, async (req, res) => {
             },
             body: JSON.stringify({ ma_lop }),
         });
+        await syncSharedRegistrations(maSv, [{
+            ma_lop,
+            ma_mon: target.ma_mon,
+            trang_thai: 'CANCELLED',
+        }]);
         return res.json(result);
     } catch (err) {
         if (err.status) return res.status(err.status).json({ error: err.message });
@@ -292,7 +407,7 @@ app.post('/api/registration/cancel', requireAuth, async (req, res) => {
     }
 });
 
-// ==================== 7. HEALTH CHECK ====================
+// ==================== 8. HEALTH CHECK ====================
 app.get('/api/health', async (req, res) => {
     const out = {};
     for (const [name, pool] of Object.entries(pools)) {
