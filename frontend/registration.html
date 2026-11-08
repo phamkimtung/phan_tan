@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Đăng ký tín chỉ — XLink</title>
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body class="dashboard-page registration-page">
+    <div class="app-shell">
+        <aside class="sidebar">
+            <a class="brand" href="/dashboard.html" aria-label="XLink — Trang chủ">
+                <span class="brand-mark">X</span>
+                <span>XLink<small>CỔNG SINH VIÊN</small></span>
+            </a>
+            <nav class="side-nav" aria-label="Điều hướng chính">
+                <p class="nav-caption">CỔNG THÔNG TIN SINH VIÊN</p>
+                <a class="nav-link" href="/dashboard.html"><span class="nav-icon">▤</span>Thông tin cá nhân</a>
+                <a class="nav-link active" href="/registration.html"><span class="nav-icon">✎</span>Đăng ký tín chỉ</a>
+                <a class="nav-link" href="/schedule.html"><span class="nav-icon">☷</span>Lịch học</a>
+            </nav>
+            <div class="sidebar-footer">XLink · Hệ thống đăng ký học phần</div>
+        </aside>
+
+        <div class="workspace">
+            <header class="topbar">
+                <div class="topbar-context"><span class="topbar-dot"></span>XLINK · ĐĂNG KÝ TÍN CHỈ</div>
+                <div class="topbar-user">
+                    <span class="avatar">SV</span>
+                    <span id="who">...</span>
+                    <button id="btnLogout" class="btn btn-danger">Đăng xuất</button>
+                </div>
+            </header>
+
+            <main class="dashboard-content">
+                <section class="page-heading">
+                    <div>
+                        <p class="eyebrow">QUẢN LÝ HỌC TẬP</p>
+                        <h1>Đăng ký tín chỉ</h1>
+                        <p class="page-description">Đăng ký, xem và điều chỉnh các học phần đã chọn ngay tại đây.</p>
+                    </div>
+                </section>
+
+                <div id="studentRegistrationBox" class="registration-content" style="display: none;">
+                    <section class="registration-banner">
+                        <div class="banner-icon" aria-hidden="true">▦</div>
+                        <div class="banner-copy">
+                            <p class="eyebrow">HỌC KỲ HIỆN TẠI</p>
+                            <h2>Các lớp đang mở đăng ký</h2>
+                            <p>Kiểm tra lịch học, sĩ số và đăng ký lớp học phần.</p>
+                        </div>
+                        <div id="registrationPeriodBadge" class="period-badge"></div>
+                    </section>
+
+                    <div id="registrationAlert" class="registration-alert" style="display: none;"></div>
+
+                    <section class="data-panel" id="registeredClassesPanel">
+                        <div class="section-heading">
+                            <div>
+                                <p class="eyebrow">HỌC PHẦN CỦA TÔI</p>
+                                <h2>Các lớp đã đăng ký</h2>
+                            </div>
+                            <div class="registration-actions">
+                                <span id="registeredCountBadge" class="badge badge-active">0 lớp</span>
+                                <button id="btnConfirmAll" class="btn btn-primary" disabled>Đăng ký tất cả</button>
+                            </div>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Mã lớp học phần</th>
+                                        <th>Tên học phần</th>
+                                        <th>Số tín chỉ</th>
+                                        <th>Lịch học</th>
+                                        <th>Phòng</th>
+                                        <th>Giảng viên</th>
+                                        <th>Trạng thái</th>
+                                        <th>Điều chỉnh</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="editableClassesTableBody">
+                                    <tr><td colspan="8" class="empty-cell">Đang tải học phần đã đăng ký...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+
+                    <section class="data-panel" id="openClassesPanel">
+                        <div class="section-heading">
+                            <div>
+                                <p class="eyebrow">DANH SÁCH HỌC PHẦN</p>
+                                <h2>Lớp học phần đang mở</h2>
+                            </div>
+                            <button id="btnRefreshClasses" class="btn btn-secondary">↻ <span>Tải lại</span></button>
+                        </div>
+                        <div id="departmentTabs" class="department-tabs" role="tablist" aria-label="Lọc học phần theo khoa">
+                            <button class="department-tab active" type="button" role="tab" aria-selected="true" data-department="ALL">Tất cả</button>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Mã lớp học phần</th>
+                                        <th>Tên học phần</th>
+                                        <th>Khoa</th>
+                                        <th>Lịch học</th>
+                                        <th>Phòng</th>
+                                        <th>Giảng viên</th>
+                                        <th>Sĩ số</th>
+                                        <th>Đăng ký</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="openClassesTableBody">
+                                    <tr><td colspan="8" class="empty-cell">Đang tải danh sách lớp học phần...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <script src="/js/dashboard.js"></script>
+</body>
+</html>

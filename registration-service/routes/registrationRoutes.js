@@ -7,6 +7,7 @@ const c = require('../controllers/registrationController');
 router.get('/classes', c.getInternalClasses);
 router.get('/my-classes', c.getInternalMyClasses);
 router.post('/register', c.internalRegister);
+router.post('/confirm-batch', c.internalConfirmBatch);
 router.post('/cancel', c.internalCancel);
 
 // KHÔNG có /periods và /courses ở node — đó là endpoint của Shared DB

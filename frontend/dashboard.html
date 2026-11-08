@@ -3,111 +3,84 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Bảng điều khiển — Hệ thống Đăng ký Học phần</title>
+    <title>Thông tin cá nhân — XLink</title>
     <link rel="stylesheet" href="/css/style.css">
 </head>
-<body>
-    <div class="dashboard-container">
-        <div class="header-bar">
-            <div>
-                <h1>Xin chào, <span id="who" style="color: var(--primary);">...</span></h1>
-                <p class="subtitle" style="text-align: left; margin-bottom: 0;">Chào mừng bạn đến với hệ thống đăng ký học phần phân tán</p>
-            </div>
-            <button id="btnLogout" class="btn btn-danger">Đăng xuất</button>
-        </div>
+<body class="dashboard-page">
+    <div class="app-shell">
+        <aside class="sidebar">
+            <a class="brand" href="/dashboard.html" aria-label="XLink — Trang chủ">
+                <span class="brand-mark">X</span>
+                <span>XLink<small>CỔNG SINH VIÊN</small></span>
+            </a>
+            <nav class="side-nav" aria-label="Điều hướng chính">
+                <p class="nav-caption">CỔNG THÔNG TIN SINH VIÊN</p>
+                <a class="nav-link active" href="/dashboard.html"><span class="nav-icon">▤</span>Thông tin cá nhân</a>
+                <a class="nav-link" href="/registration.html"><span class="nav-icon">✎</span>Đăng ký tín chỉ</a>
+                <a class="nav-link" href="/schedule.html"><span class="nav-icon">☷</span>Lịch học</a>
+            </nav>
+            <div class="sidebar-footer">Hệ thống đăng ký học phần</div>
+        </aside>
 
-        <h2 style="font-size: 18px; margin-bottom: 12px;">Thông tin tài khoản</h2>
-        <div class="info-card" id="userInfoCard">
-            <!-- Được render từ dashboard.js -->
-            <div class="info-item">Đang tải thông tin...</div>
-        </div>
-
-        <!-- KHU VỰC ĐĂNG KÝ HỌC PHẦN DÀNH CHO SINH VIÊN (REGISTRATION MICROSERVICE) -->
-        <div id="studentRegistrationBox" style="display: none; margin-top: 36px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 2px solid var(--border); padding-bottom: 10px;">
-                <div>
-                    <h2 style="font-size: 20px; color: var(--primary);">Đăng Ký Học Phần (Microservice)</h2>
-                    <p class="subtitle" style="text-align: left; margin-bottom: 0;">Service xử lý phân tán: Khóa dòng ACID, kiểm tra trùng lịch & bắn sự kiện Kafka</p>
+        <div class="workspace">
+            <header class="topbar">
+                <div class="topbar-context"><span class="topbar-dot"></span>XLINK · THÔNG TIN CÁ NHÂN</div>
+                <div class="topbar-user">
+                    <span class="avatar">SV</span>
+                    <span id="who">...</span>
+                    <button id="btnLogout" class="btn btn-danger">Đăng xuất</button>
                 </div>
-                <div id="registrationPeriodBadge"></div>
-            </div>
+            </header>
 
-            <!-- Khung thông báo kết quả (Alert) -->
-            <div id="registrationAlert" style="display: none; padding: 12px 16px; border-radius: var(--radius); margin-bottom: 20px; font-weight: 500;"></div>
-
-            <!-- BẢNG 1: LỚP ĐÃ ĐĂNG KÝ (THỜI KHÓA BIỂU CỦA BẠN) -->
-            <div style="margin-bottom: 28px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                    <h3 style="font-size: 16px;">📚 Lớp học phần đã đăng ký thành công</h3>
-                    <span id="registeredCountBadge" class="badge badge-active">0 lớp</span>
-                </div>
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Mã LHP</th>
-                            <th>Tên lớp học phần</th>
-                            <th>Số TC</th>
-                            <th>Lịch học</th>
-                            <th>Phòng</th>
-                            <th>Giảng viên</th>
-                            <th>Hành động</th>
-                        </tr>
-                    </thead>
-                    <tbody id="myClassesTableBody">
-                        <tr><td colspan="7" style="text-align:center; color: var(--text-muted);">Chưa đăng ký lớp nào</td></tr>
-                    </tbody>
-                </table>
-            </div>
-
-            <!-- BẢNG 2: DANH SÁCH LỚP HỌC PHẦN ĐANG MỞ ĐĂNG KÝ -->
-            <div>
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-                    <h3 style="font-size: 16px;">📝 Danh sách lớp học phần đang mở</h3>
-                    <div style="display: flex; gap: 8px;">
-                        <button id="btnRefreshClasses" class="btn btn-secondary" style="padding: 6px 12px; font-size: 13px;">🔄 Tải lại</button>
+            <main class="dashboard-content">
+                <section class="page-heading">
+                    <div>
+                        <p class="eyebrow">HỒ SƠ SINH VIÊN</p>
+                        <h1>Thông tin cá nhân</h1>
+                        <p class="page-description">Thông tin tài khoản và hồ sơ sinh viên của bạn.</p>
                     </div>
-                </div>
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Mã LHP</th>
-                            <th>Tên lớp học phần</th>
-                            <th>Khoa</th>
-                            <th>Lịch học</th>
-                            <th>Phòng</th>
-                            <th>Giảng viên</th>
-                            <th>Sĩ số</th>
-                            <th>Đăng ký</th>
-                        </tr>
-                    </thead>
-                    <tbody id="openClassesTableBody">
-                        <tr><td colspan="8" style="text-align:center;">Đang tải danh sách lớp học phần...</td></tr>
-                    </tbody>
-                </table>
-            </div>
-        </div>
+                </section>
 
-        <div id="adminBox" style="display: none; margin-top: 32px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                <h2 style="font-size: 18px;">Quản lý toàn bộ tài khoản (ADMIN)</h2>
-                <span class="badge badge-role">Quyền Quản Trị</span>
-            </div>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Mã TK</th>
-                        <th>Tên đăng nhập</th>
-                        <th>Họ tên</th>
-                        <th>Mã SV</th>
-                        <th>Khoa</th>
-                        <th>Vai trò</th>
-                        <th>Trạng thái</th>
-                        <th>Đăng nhập cuối</th>
-                        <th>Ngày tạo</th>
-                    </tr>
-                </thead>
-                <tbody id="accountTableBody"></tbody>
-            </table>
+                <section class="account-panel" aria-labelledby="accountHeading">
+                    <div class="panel-heading">
+                        <div>
+                            <p class="eyebrow">TÀI KHOẢN</p>
+                            <h2 id="accountHeading">Thông tin cá nhân</h2>
+                        </div>
+                    </div>
+                    <div class="info-card" id="userInfoCard">
+                        <div class="info-item">Đang tải thông tin...</div>
+                    </div>
+                </section>
+
+                <section id="adminBox" class="data-panel admin-panel" style="display: none;">
+                    <div class="section-heading">
+                        <div>
+                            <p class="eyebrow">QUẢN TRỊ HỆ THỐNG</p>
+                            <h2>Quản lý tài khoản</h2>
+                        </div>
+                        <span class="badge badge-role">Quyền Quản Trị</span>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Mã TK</th>
+                                    <th>Tên đăng nhập</th>
+                                    <th>Họ tên</th>
+                                    <th>Mã SV</th>
+                                    <th>Khoa</th>
+                                    <th>Vai trò</th>
+                                    <th>Trạng thái</th>
+                                    <th>Đăng nhập cuối</th>
+                                    <th>Ngày tạo</th>
+                                </tr>
+                            </thead>
+                            <tbody id="accountTableBody"></tbody>
+                        </table>
+                    </div>
+                </section>
+            </main>
         </div>
     </div>
 
