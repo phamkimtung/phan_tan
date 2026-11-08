@@ -26,6 +26,27 @@ document.addEventListener('DOMContentLoaded', async () => {
         return '—';
     }
 
+    function getClassSessions(c) {
+        if (Array.isArray(c.lich_hoc)) return c.lich_hoc;
+        if (typeof c.lich_hoc === 'string') {
+            try {
+                const sessions = JSON.parse(c.lich_hoc);
+                return Array.isArray(sessions) ? sessions : [];
+            } catch (err) {
+                console.error('[Schedule UI Error] Invalid class schedule data.', err);
+            }
+        }
+        if (c.thu != null && c.tiet_bat_dau != null) {
+            return [{
+                thu: c.thu,
+                tiet_bat_dau: c.tiet_bat_dau,
+                tiet_ket_thuc: c.tiet_ket_thuc,
+                phong_hoc: c.phong_hoc,
+            }];
+        }
+        return [];
+    }
+
     function formatPhongHoc(c) {
         if (Array.isArray(c.lich_hoc) && c.lich_hoc.length) {
             const rooms = [...new Set(c.lich_hoc.map(l => l.phong_hoc).filter(Boolean))];
@@ -103,6 +124,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         const alertBox = document.getElementById('registrationAlert');
         const periodBadge = document.getElementById('registrationPeriodBadge');
         const myClassesTbody = document.getElementById('myClassesTableBody');
+        const scheduleGrid = document.getElementById('scheduleGrid');
+        const scheduleEmpty = document.getElementById('scheduleEmpty');
+        const scheduleClassCount = document.getElementById('scheduleClassCount');
         const editableClassesTbody = document.getElementById('editableClassesTableBody');
         const openClassesTbody = document.getElementById('openClassesTableBody');
         const registeredClassesPanel = document.getElementById('registeredClassesPanel');
@@ -120,6 +144,102 @@ document.addEventListener('DOMContentLoaded', async () => {
             KT: 'Kinh tế',
             CK: 'Cơ khí',
         };
+
+        function renderSchedule(classes) {
+            if (!scheduleGrid) return;
+
+            const days = [
+                { value: 2, label: 'Thứ 2' },
+                { value: 3, label: 'Thứ 3' },
+                { value: 4, label: 'Thứ 4' },
+                { value: 5, label: 'Thứ 5' },
+                { value: 6, label: 'Thứ 6' },
+                { value: 7, label: 'Thứ 7' },
+                { value: 8, label: 'Chủ nhật' },
+            ];
+            const colors = ['cyan', 'blue', 'violet', 'green', 'amber'];
+            const sessions = classes.flatMap((course, courseIndex) =>
+                getClassSessions(course).map(session => ({ course, session, courseIndex }))
+            ).filter(({ session }) => {
+                const day = Number(session.thu) === 1 ? 8 : Number(session.thu);
+                const start = Number(session.tiet_bat_dau);
+                const end = Number(session.tiet_ket_thuc);
+                return days.some(item => item.value === day)
+                    && Number.isInteger(start)
+                    && Number.isInteger(end)
+                    && start >= 1
+                    && end >= start
+                    && end <= 12;
+            });
+
+            if (scheduleClassCount) {
+                scheduleClassCount.textContent = `${classes.length} lớp`;
+            }
+            if (scheduleEmpty) {
+                scheduleEmpty.hidden = sessions.length > 0;
+                scheduleEmpty.textContent = classes.length === 0
+                    ? 'Chưa có học phần nào được xác nhận đăng ký.'
+                    : 'Các học phần đã xác nhận chưa có thông tin lịch học hợp lệ.';
+            }
+            scheduleGrid.replaceChildren();
+
+            days.forEach((day, index) => {
+                const heading = document.createElement('div');
+                heading.className = `schedule-day-heading${day.value === 8 ? ' is-sunday' : ''}`;
+                heading.setAttribute('role', 'columnheader');
+                heading.style.gridColumn = String(index + 2);
+                heading.style.gridRow = '1';
+                heading.textContent = day.label;
+                scheduleGrid.append(heading);
+            });
+
+            for (let period = 1; period <= 12; period += 1) {
+                const label = document.createElement('div');
+                label.className = 'schedule-period-label';
+                label.setAttribute('role', 'rowheader');
+                label.style.gridColumn = '1';
+                label.style.gridRow = String(period + 1);
+                label.textContent = `Tiết ${period}`;
+                scheduleGrid.append(label);
+
+                days.forEach((day, index) => {
+                    const slot = document.createElement('div');
+                    slot.className = `schedule-slot${day.value === 8 ? ' is-sunday' : ''}`;
+                    slot.setAttribute('role', 'gridcell');
+                    slot.style.gridColumn = String(index + 2);
+                    slot.style.gridRow = String(period + 1);
+                    scheduleGrid.append(slot);
+                });
+            }
+
+            sessions.forEach(({ course, session, courseIndex }) => {
+                const dayValue = Number(session.thu) === 1 ? 8 : Number(session.thu);
+                const dayIndex = days.findIndex(day => day.value === dayValue);
+                const start = Number(session.tiet_bat_dau);
+                const end = Number(session.tiet_ket_thuc);
+                const event = document.createElement('article');
+                event.className = `schedule-event schedule-event--${colors[courseIndex % colors.length]}`;
+                event.setAttribute('role', 'gridcell');
+                event.setAttribute(
+                    'aria-label',
+                    `${f.tenMon(course)}, ${days[dayIndex].label}, tiết ${start} đến ${end}, phòng ${session.phong_hoc || 'chưa có'}`
+                );
+                event.style.gridColumn = String(dayIndex + 2);
+                event.style.gridRow = `${start + 1} / span ${end - start + 1}`;
+
+                const title = document.createElement('strong');
+                title.className = 'schedule-event-title';
+                title.textContent = f.tenMon(course);
+                const code = document.createElement('span');
+                code.className = 'schedule-event-code';
+                code.textContent = f.maLop(course);
+                const detail = document.createElement('span');
+                detail.className = 'schedule-event-detail';
+                detail.textContent = `Tiết ${start}-${end}${session.phong_hoc ? ` · ${session.phong_hoc}` : ''}`;
+                event.append(title, code, detail);
+                scheduleGrid.append(event);
+            });
+        }
 
         function renderDepartmentTabs() {
             if (!departmentTabs) return;
@@ -210,6 +330,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                     if (myRes.ok) {
                         const myClasses = await myRes.json();
                         registeredClassSet = new Set(myClasses.map(f.maLop));
+                        const confirmedClasses = myClasses.filter(c => c.trang_thai === 'CONFIRMED');
+                        renderSchedule(confirmedClasses);
                         const pendingCount = myClasses.filter(c => c.trang_thai === 'PENDING').length;
                         if (btnConfirmAll) btnConfirmAll.disabled = pendingCount === 0;
 
@@ -221,7 +343,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                             const canEditRegistrations = Boolean(editableClassesTbody);
                             const visibleClasses = canEditRegistrations
                                 ? myClasses
-                                : myClasses.filter(c => c.trang_thai === 'CONFIRMED');
+                                : confirmedClasses;
                             const columnCount = canEditRegistrations ? 8 : 6;
                             classesTableBody.innerHTML = visibleClasses.length === 0
                                 ? `<tr><td colspan="${columnCount}" class="empty-cell">Bạn chưa đăng ký lớp học phần nào.</td></tr>`

@@ -37,7 +37,7 @@
                     <div>
                         <p class="eyebrow">THỜI KHÓA BIỂU</p>
                         <h1>Lịch học của tôi</h1>
-                        <p class="page-description">Chỉ xem lịch các học phần đã đăng ký. Muốn thay đổi, hãy vào trang Đăng ký tín chỉ.</p>
+                        <p class="page-description">Lịch tuần các học phần đã xác nhận. Muốn thay đổi, hãy vào trang Đăng ký tín chỉ.</p>
                     </div>
                 </section>
 
@@ -53,6 +53,23 @@
                     </section>
 
                     <div id="registrationAlert" class="registration-alert" style="display: none;"></div>
+
+                    <section class="data-panel schedule-panel" aria-labelledby="scheduleHeading">
+                        <div class="section-heading schedule-heading">
+                            <div>
+                                <p class="eyebrow">THỜI KHÓA BIỂU</p>
+                                <h2 id="scheduleHeading">Lịch học trong tuần</h2>
+                            </div>
+                            <span id="scheduleClassCount" class="badge badge-role">0 lớp</span>
+                        </div>
+                        <p id="scheduleEmpty" class="schedule-empty" hidden>
+                            Chưa có học phần nào được xác nhận đăng ký.
+                        </p>
+                        <div class="schedule-scroll" role="region" aria-label="Thời khóa biểu theo tuần" tabindex="0">
+                            <div id="scheduleGrid" class="schedule-grid" role="grid" aria-label="Lịch học theo tiết và thứ"></div>
+                        </div>
+                        <div class="schedule-legend"><span></span> Học phần đã đăng ký</div>
+                    </section>
 
                     <section class="data-panel" id="registeredClassesPanel">
                         <div class="section-heading">
