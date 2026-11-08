@@ -391,6 +391,10 @@ tr:hover {
     transition: background .15s, color .15s;
 }
 
+.dashboard-page .nav-link[hidden] {
+    display: none;
+}
+
 .dashboard-page .nav-link:hover,
 .dashboard-page .nav-link.active {
     background: #eff6ff;
@@ -839,6 +843,100 @@ tr:hover {
 .dashboard-page .btn-secondary:hover {
     border-color: #bfdbfe;
     color: #1d4ed8;
+}
+
+.dashboard-page .grade-form {
+    display: flex;
+    min-width: 150px;
+    align-items: center;
+    gap: 6px;
+}
+
+.dashboard-page .grade-form input {
+    min-width: 72px;
+    padding: 7px 8px;
+    font-size: 12px;
+}
+
+.dashboard-page .grade-form .btn {
+    min-height: 32px;
+    padding: 6px 9px;
+    font-size: 11px;
+}
+
+.dashboard-page .grade-instruction {
+    padding: 12px 18px 0;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.dashboard-page .grade-student-row {
+    cursor: pointer;
+}
+
+.dashboard-page .grade-student-row:hover,
+.dashboard-page .grade-student-row:focus {
+    outline: none;
+    background: #eff6ff;
+}
+
+.dashboard-page .grade-detail-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 16px 18px;
+    border-bottom: 1px solid #edf0f3;
+}
+
+.dashboard-page .grade-modal {
+    width: min(940px, calc(100vw - 32px));
+    max-width: 940px;
+    max-height: min(82vh, 760px);
+    margin: auto;
+    padding: 0;
+    overflow: auto;
+    border: 1px solid #e1e5eb;
+    border-radius: 10px;
+    background: #fff;
+    color: var(--text-main);
+    box-shadow: 0 24px 70px rgb(15 23 42 / 25%);
+}
+
+.dashboard-page .grade-modal::backdrop {
+    background: rgb(15 23 42 / 55%);
+    backdrop-filter: blur(2px);
+}
+
+.dashboard-page .grade-modal .grade-detail-heading {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #fff;
+}
+
+.dashboard-page .grade-modal .table-wrap {
+    max-height: 55vh;
+    overflow: auto;
+}
+
+.dashboard-page .grade-modal table {
+    min-width: 700px;
+}
+
+.dashboard-page .grade-modal [hidden] {
+    display: none;
+}
+
+.dashboard-page .grade-detail-heading h3 {
+    color: #303642;
+    font-size: 14px;
+}
+
+.dashboard-page .grade-prerequisite-hint {
+    margin-top: 3px;
+    color: var(--text-muted);
+    font-size: 11px;
 }
 
 .dashboard-page .table-wrap {

@@ -19,6 +19,15 @@ const app = express();
 // ==================== MIDDLEWARES ====================
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use('/api', (req, res, next) => {
+    const startedAt = Date.now();
+    res.on('finish', () => {
+        console.info(
+            `[auth-service] ${new Date().toISOString()} ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`
+        );
+    });
+    next();
+});
 
 const publicPath = path.join(__dirname, '../frontend');
 app.use(express.static(publicPath));
@@ -48,6 +57,7 @@ const NODE_CONFIG = {
     KT: process.env.NODE_KT_URL_INTERNAL || 'http://localhost:3002',
     CK: process.env.NODE_CK_URL_INTERNAL || 'http://localhost:3003',
 };
+const EVALUATE_SERVICE_URL = process.env.EVALUATE_SERVICE_URL || 'http://localhost:3004';
 
 // Đường dẫn mà registration-service mount router.
 // Nếu node của bạn mount ở path khác (vd '/internal'), đổi đúng 1 chỗ này.
@@ -63,6 +73,26 @@ async function fetchNode(nodeName, endpoint, options = {}) {
         throw err;
     }
     return res.json();
+}
+
+async function fetchEvaluate(endpoint, options = {}) {
+    let response;
+    try {
+        response = await fetch(`${EVALUATE_SERVICE_URL}${endpoint}`, options);
+    } catch (cause) {
+        const error = new Error('Không thể kết nối Evaluate Service.');
+        error.status = 503;
+        error.cause = cause;
+        throw error;
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        const error = new Error(payload.error || `Evaluate Service trả về ${response.status}`);
+        error.status = response.status;
+        throw error;
+    }
+    return payload;
 }
 
 // Chuẩn hoá response: node có thể trả [...] hoặc { data: [...] }
@@ -113,6 +143,60 @@ function findOverlap(existingLichHoc, newLichHoc) {
     }
     return null;
 }
+
+const requireLecturer = (req, res, next) => {
+    if (req.session.user.vai_tro !== 'GIANG_VIEN') {
+        return res.status(403).json({ error: 'Chỉ giảng viên mới được sử dụng chức năng chấm điểm.' });
+    }
+    next();
+};
+
+async function getPrerequisiteError(maSv, target, activeRegistrations) {
+    const result = await fetchEvaluate('/api/evaluate/prerequisites/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            ma_sv: maSv,
+            ma_mon: target.ma_mon,
+            hoc_ky: target.hoc_ky,
+            nam_hoc: target.nam_hoc,
+            active_registrations: activeRegistrations,
+        }),
+    });
+    return result.error;
+}
+
+app.get('/api/grades', requireAuth, requireLecturer, async (req, res) => {
+    try {
+        res.json(await fetchEvaluate('/api/evaluate/students'));
+    } catch (err) {
+        console.error('[GET /api/grades]', err);
+        res.status(err.status || 502).json({ error: err.message });
+    }
+});
+
+app.get('/api/grades/:ma_sv/prerequisite-courses', requireAuth, requireLecturer, async (req, res) => {
+    try {
+        const studentId = encodeURIComponent(req.params.ma_sv);
+        res.json(await fetchEvaluate(`/api/evaluate/students/${studentId}/prerequisite-courses`));
+    } catch (err) {
+        console.error('[GET /api/grades/:ma_sv/prerequisite-courses]', err);
+        res.status(err.status || 502).json({ error: err.message });
+    }
+});
+
+app.post('/api/grades', requireAuth, requireLecturer, async (req, res) => {
+    try {
+        res.json(await fetchEvaluate('/api/evaluate/grades', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(req.body || {}),
+        }));
+    } catch (err) {
+        console.error('[POST /api/grades]', err);
+        res.status(err.status || 502).json({ error: err.message });
+    }
+});
 
 // ==================== 1. ĐỢT ĐĂNG KÝ (Shared DB) ====================
 app.get('/api/registration/periods', requireAuth, async (req, res) => {
@@ -242,6 +326,11 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
         const target = allClasses.find(c => c.ma_lop === ma_lop);
         if (!target) return res.status(404).json({ error: 'Lớp không tồn tại.' });
 
+        const prerequisiteResult = await getPrerequisiteError(maSv, target, allMy);
+        if (prerequisiteResult) {
+            return res.status(400).json({ error: prerequisiteResult });
+        }
+
         // C. Kiểm tra trùng lịch
         for (const existing of allMy) {
             const overlap = findOverlap(existing.lich_hoc, target.lich_hoc);
@@ -313,6 +402,7 @@ app.post('/api/registration/confirm-all', requireAuth, async (req, res) => {
                 );
                 return {
                     node,
+                    registrations: normalizeArray(result),
                     pending: normalizeArray(result)
                         .filter(registration => registration.trang_thai === 'PENDING'),
                 };
@@ -322,6 +412,18 @@ app.post('/api/registration/confirm-all', requireAuth, async (req, res) => {
 
         if (pendingByNode.length === 0) {
             return res.status(400).json({ error: 'Bạn chưa có học phần nào đang giữ chỗ.' });
+        }
+
+        const activeRegistrations = registrationsByNode.flatMap(item => item.registrations);
+        for (const registration of pendingByNode.flatMap(item => item.pending)) {
+            const prerequisiteResult = await getPrerequisiteError(
+                maSv,
+                registration,
+                activeRegistrations
+            );
+            if (prerequisiteResult) {
+                return res.status(400).json({ error: prerequisiteResult });
+            }
         }
 
         for (const { node, pending } of pendingByNode) {
@@ -427,6 +529,15 @@ app.get('/api/health', async (req, res) => {
             out.nodes[node] = 'fail: ' + e.message;
         }
     }
+    try {
+        const evaluateResponse = await fetch(`${EVALUATE_SERVICE_URL}/health`, {
+            signal: AbortSignal.timeout(3000),
+        });
+        out.evaluateService = evaluateResponse.ok ? 'ok' : `fail: ${evaluateResponse.status}`;
+    } catch (err) {
+        out.evaluateService = `fail: ${err.message}`;
+    }
+
     res.json(out);
 });
 
@@ -436,4 +547,5 @@ app.listen(PORT, () => {
     console.log(`🚀 Auth Service & Gateway: http://localhost:${PORT}`);
     console.log(`🔗 Nodes:`);
     Object.entries(NODE_CONFIG).forEach(([k, v]) => console.log(`   - ${k}: ${v}${REG_PATH}`));
+    console.log(`🔗 Evaluate Service: ${EVALUATE_SERVICE_URL}`);
 });

@@ -65,6 +65,22 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         const who = document.getElementById('who');
         if (who) who.textContent = me.ho_ten ? `${me.ho_ten} (${me.username})` : me.username;
+        const avatar = document.querySelector('.avatar');
+        if (avatar) avatar.textContent = me.vai_tro === 'GIANG_VIEN' ? 'GV' : 'SV';
+        if (me.vai_tro === 'GIANG_VIEN') {
+            const navCaption = document.getElementById('navCaption');
+            const pageEyebrow = document.getElementById('pageEyebrow');
+            const pageTitle = document.getElementById('pageTitle');
+            const pageDescription = document.getElementById('pageDescription');
+            if (navCaption) navCaption.textContent = 'CỔNG THÔNG TIN GIẢNG VIÊN';
+            if (pageEyebrow) pageEyebrow.textContent = 'CỔNG GIẢNG VIÊN';
+            if (pageTitle) pageTitle.textContent = 'Bảng điều khiển giảng viên';
+            if (pageDescription) pageDescription.textContent = 'Nhập điểm và theo dõi kết quả học tập của sinh viên.';
+        }
+        if (!me.ma_sv) {
+            document.querySelectorAll('.side-nav a[href="/registration.html"], .side-nav a[href="/schedule.html"]')
+                .forEach(link => { link.hidden = true; });
+        }
 
         const infoCard = document.getElementById('userInfoCard');
         if (infoCard) {
@@ -115,9 +131,203 @@ document.addEventListener('DOMContentLoaded', async () => {
             regBox.style.display = 'block';
             initRegistrationUI();
         }
+        if (me.vai_tro === 'GIANG_VIEN') {
+            const lecturerPanel = document.getElementById('lecturerGradesPanel');
+            if (lecturerPanel) {
+                lecturerPanel.hidden = false;
+                initLecturerGrades();
+            }
+        }
     } catch (err) {
         console.error(err);
         window.location.href = '/login.html';
+    }
+
+    function initLecturerGrades() {
+        const panel = document.getElementById('lecturerGradesPanel');
+        const studentsTableBody = document.getElementById('gradesTableBody');
+        const coursesTableBody = document.getElementById('gradeCoursesTableBody');
+        const alertBox = document.getElementById('gradesAlert');
+        const refreshButton = document.getElementById('btnRefreshGrades');
+        const coursesModal = document.getElementById('gradeCoursesModal');
+        const coursesHint = document.getElementById('gradeCoursesHint');
+        const selectedStudentLabel = document.getElementById('selectedGradeStudent');
+        const closeModalButton = document.getElementById('btnCloseGradeModal');
+        if (!panel || !studentsTableBody || !coursesTableBody || !alertBox
+            || !coursesModal || !coursesHint || !selectedStudentLabel) return;
+
+        let selectedStudent = null;
+        let selectedStudentName = '';
+
+        function escapeHtml(value) {
+            return String(value ?? '').replace(/[&<>"']/g, character => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;',
+            })[character]);
+        }
+
+        function showGradeAlert(message, isError = false) {
+            alertBox.hidden = false;
+            alertBox.textContent = message;
+            alertBox.style.backgroundColor = isError ? 'var(--danger-bg)' : 'var(--success-bg)';
+            alertBox.style.color = isError ? 'var(--danger)' : 'var(--success)';
+            alertBox.style.border = `1px solid ${isError ? 'var(--danger)' : 'var(--success)'}`;
+        }
+
+        async function loadStudents() {
+            studentsTableBody.innerHTML = '<tr><td colspan="3" class="empty-cell">Đang tải danh sách sinh viên...</td></tr>';
+            try {
+                const response = await fetch('/api/grades');
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'Không thể tải danh sách sinh viên.');
+
+                const students = [...new Map(
+                    result.map(student => [student.ma_sv, student])
+                ).values()];
+                if (students.length === 0) {
+                    studentsTableBody.innerHTML = '<tr><td colspan="3" class="empty-cell">Chưa có sinh viên xác nhận đăng ký lớp học phần.</td></tr>';
+                    return;
+                }
+
+                studentsTableBody.innerHTML = students.map(student => `
+                    <tr class="grade-student-row" data-ma-sv="${escapeHtml(student.ma_sv)}"
+                        data-ho-ten="${escapeHtml(student.ho_ten || '')}" tabindex="0"
+                        aria-label="Nhấp đúp để xem môn tiên quyết của ${escapeHtml(student.ho_ten || student.ma_sv)}">
+                        <td><b>${escapeHtml(student.ma_sv)}</b></td>
+                        <td>${escapeHtml(student.ho_ten || '—')}</td>
+                        <td>${student.so_mon_tien_quyet}</td>
+                    </tr>
+                `).join('');
+            } catch (err) {
+                console.error('[Grades Students UI Error]', err);
+                studentsTableBody.innerHTML = '<tr><td colspan="3" class="empty-cell">Không thể tải danh sách sinh viên.</td></tr>';
+                showGradeAlert(err.message || 'Không thể tải danh sách sinh viên.', true);
+            }
+        }
+
+        async function showStudentCourses(studentId, studentName) {
+            selectedStudent = studentId;
+            selectedStudentName = studentName;
+            selectedStudentLabel.textContent = `${studentName} (${studentId})`;
+            if (!coursesModal.open) coursesModal.showModal();
+            coursesHint.style.color = 'var(--text-muted)';
+            coursesHint.textContent = 'Đang tải các môn tiên quyết sinh viên đã xác nhận đăng ký...';
+            coursesTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Đang tải các môn tiên quyết...</td></tr>';
+            try {
+                const response = await fetch(
+                    `/api/grades/${encodeURIComponent(studentId)}/prerequisite-courses`
+                );
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'Không thể tải các môn tiên quyết.');
+
+                if (result.length === 0) {
+                    coursesHint.textContent = 'Không tìm thấy môn tiên quyết đang học đã xác nhận. Hãy kiểm tra sinh viên đã đăng ký lớp và môn học đã được khai báo trong dieu_kien_tien_quyet.';
+                    coursesTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Không có môn tiên quyết nào đủ điều kiện chấm điểm cho sinh viên này.</td></tr>';
+                    return;
+                }
+
+                coursesHint.textContent = `Có ${result.length} lớp môn tiên quyết đang học.`;
+                coursesTableBody.innerHTML = result.map(course => {
+                    const status = course.ket_qua === 'DAT'
+                        ? '<span class="badge badge-active">Đạt</span>'
+                        : course.ket_qua === 'KHONG_DAT'
+                            ? '<span class="badge badge-locked">Không đạt</span>'
+                            : '<span class="badge badge-role">Chưa chấm</span>';
+                    return `
+                        <tr>
+                            <td>
+                                <b>${escapeHtml(course.ten_mon)} (${escapeHtml(course.ma_mon)})</b>
+                                <div class="grade-prerequisite-hint">Tiên quyết cho: ${escapeHtml(course.cac_mon_yeu_cau)}</div>
+                            </td>
+                            <td>${escapeHtml(course.ma_lop)}</td>
+                            <td>${escapeHtml(course.hoc_ky)} · ${escapeHtml(course.nam_hoc)}</td>
+                            <td>
+                                <form class="grade-form" data-ma-sv="${escapeHtml(course.ma_sv)}" data-ma-lop="${escapeHtml(course.ma_lop)}">
+                                    <input aria-label="Điểm môn ${escapeHtml(course.ten_mon)} của sinh viên ${escapeHtml(course.ma_sv)}"
+                                        name="diem_so" type="number" min="0" max="10" step="0.1"
+                                        value="${course.diem_so == null ? '' : escapeHtml(course.diem_so)}" required>
+                                    <button class="btn btn-primary" type="submit">Lưu</button>
+                                </form>
+                            </td>
+                            <td>${status}</td>
+                        </tr>
+                    `;
+                }).join('');
+            } catch (err) {
+                console.error('[Grade Courses UI Error]', err);
+                coursesHint.textContent = err.message || 'Không tải được dữ liệu môn tiên quyết.';
+                coursesHint.style.color = 'var(--danger)';
+                coursesTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Không thể tải các môn tiên quyết.</td></tr>';
+            }
+        }
+
+        studentsTableBody.addEventListener('dblclick', event => {
+            const row = event.target.closest('.grade-student-row');
+            if (!row) return;
+            showStudentCourses(row.dataset.maSv, row.dataset.hoTen || row.dataset.maSv);
+        });
+
+        studentsTableBody.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            const row = event.target.closest('.grade-student-row');
+            if (!row) return;
+            event.preventDefault();
+            showStudentCourses(row.dataset.maSv, row.dataset.hoTen || row.dataset.maSv);
+        });
+
+        coursesTableBody.addEventListener('submit', async event => {
+            const form = event.target.closest('.grade-form');
+            if (!form) return;
+            event.preventDefault();
+            const input = form.querySelector('[name="diem_so"]');
+            const button = form.querySelector('button[type="submit"]');
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/grades', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        ma_sv: form.dataset.maSv,
+                        ma_lop: form.dataset.maLop,
+                        diem_so: input.value,
+                    }),
+                });
+                const result = await response.json();
+                if (!response.ok) throw new Error(result.error || 'Không thể lưu điểm.');
+                coursesHint.textContent = result.message || 'Đã lưu điểm.';
+                await showStudentCourses(selectedStudent, selectedStudentName);
+            } catch (err) {
+                console.error('[Grades Save Error]', err);
+                coursesHint.textContent = err.message || 'Lỗi kết nối khi lưu điểm.';
+                coursesHint.style.color = 'var(--danger)';
+            } finally {
+                button.disabled = false;
+            }
+        });
+
+        if (closeModalButton) {
+            closeModalButton.addEventListener('click', () => coursesModal.close());
+        }
+        coursesModal.addEventListener('click', event => {
+            if (event.target === coursesModal) coursesModal.close();
+        });
+        coursesModal.addEventListener('close', () => {
+            selectedStudent = null;
+            selectedStudentName = '';
+        });
+        if (refreshButton) {
+            refreshButton.addEventListener('click', () => {
+                if (selectedStudent) {
+                    showStudentCourses(selectedStudent, selectedStudentName);
+                } else {
+                    loadStudents();
+                }
+            });
+        }
+        loadStudents();
     }
 
     function initRegistrationUI() {
