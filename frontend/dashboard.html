@@ -14,7 +14,7 @@
                 <span>XLink<small>CỔNG SINH VIÊN</small></span>
             </a>
             <nav class="side-nav" aria-label="Điều hướng chính">
-                <p class="nav-caption">CỔNG THÔNG TIN SINH VIÊN</p>
+                <p class="nav-caption" id="navCaption">CỔNG THÔNG TIN SINH VIÊN</p>
                 <a class="nav-link active" href="/dashboard.html"><span class="nav-icon">▤</span>Thông tin cá nhân</a>
                 <a class="nav-link" href="/registration.html"><span class="nav-icon">✎</span>Đăng ký tín chỉ</a>
                 <a class="nav-link" href="/schedule.html"><span class="nav-icon">☷</span>Lịch học</a>
@@ -35,9 +35,9 @@
             <main class="dashboard-content">
                 <section class="page-heading">
                     <div>
-                        <p class="eyebrow">HỒ SƠ SINH VIÊN</p>
-                        <h1>Thông tin cá nhân</h1>
-                        <p class="page-description">Thông tin tài khoản và hồ sơ sinh viên của bạn.</p>
+                        <p class="eyebrow" id="pageEyebrow">HỒ SƠ SINH VIÊN</p>
+                        <h1 id="pageTitle">Thông tin cá nhân</h1>
+                        <p class="page-description" id="pageDescription">Thông tin tài khoản và hồ sơ sinh viên của bạn.</p>
                     </div>
                 </section>
 
@@ -51,6 +51,60 @@
                     <div class="info-card" id="userInfoCard">
                         <div class="info-item">Đang tải thông tin...</div>
                     </div>
+                </section>
+
+                <section id="lecturerGradesPanel" class="data-panel admin-panel" hidden>
+                    <div class="section-heading">
+                        <div>
+                            <p class="eyebrow">QUẢN LÝ KẾT QUẢ HỌC TẬP</p>
+                            <h2>Chấm điểm sinh viên</h2>
+                        </div>
+                        <button id="btnRefreshGrades" class="btn btn-secondary" type="button">↻ <span>Tải lại</span></button>
+                    </div>
+                    <div id="gradesAlert" class="registration-alert" role="status" aria-live="polite" hidden></div>
+                    <div id="gradeStudentsView">
+                        <p class="grade-instruction">Nhấp đúp vào sinh viên để xem và chấm các môn tiên quyết đang học.</p>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Mã sinh viên</th>
+                                        <th>Họ tên</th>
+                                        <th>Môn tiên quyết có thể chấm</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="gradesTableBody">
+                                    <tr><td colspan="3" class="empty-cell">Đang tải danh sách sinh viên...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <dialog id="gradeCoursesModal" class="grade-modal" aria-labelledby="selectedGradeStudent">
+                        <div class="grade-detail-heading">
+                            <div>
+                                <p class="eyebrow">SINH VIÊN ĐANG CHỌN</p>
+                                <h3 id="selectedGradeStudent"></h3>
+                            </div>
+                            <button id="btnCloseGradeModal" class="btn btn-secondary" type="button" aria-label="Đóng cửa sổ chấm điểm">Đóng</button>
+                        </div>
+                        <p id="gradeCoursesHint" class="grade-instruction">Các môn tiên quyết sinh viên đã xác nhận đăng ký.</p>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Môn học</th>
+                                        <th>Mã lớp</th>
+                                        <th>Học kỳ</th>
+                                        <th>Điểm (0–10)</th>
+                                        <th>Kết quả</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="gradeCoursesTableBody">
+                                    <tr><td colspan="5" class="empty-cell">Đang tải các môn tiên quyết...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </dialog>
                 </section>
 
                 <section id="adminBox" class="data-panel admin-panel" style="display: none;">

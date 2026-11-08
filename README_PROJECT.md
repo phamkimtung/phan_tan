@@ -11,8 +11,10 @@ XLink là ứng dụng web cho phép sinh viên:
 - Giữ chỗ một lớp học phần và xác nhận tất cả lớp đang giữ chỗ.
 - Hủy lớp đã giữ hoặc đã xác nhận.
 - Xem thời khóa biểu đã xác nhận; trang lịch học chỉ đọc.
+- Tài khoản giảng viên chấm điểm cho sinh viên và hoàn thiện điều kiện tiên quyết.
 
 Gateway áp giới hạn tổng cộng 18 tín chỉ cho các lớp đang giữ và đã xác nhận. Dữ liệu đăng ký được lưu tại database của node khoa và đồng bộ sang Shared DB.
+Giảng viên có thể chấm điểm sinh viên đã xác nhận đăng ký; Evaluate Service lưu điểm trong Shared DB và kiểm tra điều kiện tiên quyết trước khi giữ chỗ hoặc xác nhận học phần.
 
 ## 2. Kiến trúc tổng quan
 
@@ -24,10 +26,13 @@ auth-service (Gateway, port 3000)
   ├── phục vụ frontend/
   ├── xác thực tài khoản qua Shared DB
   ├── tổng hợp danh sách lớp
+  ├── chuyển tiếp chức năng chấm điểm/điều kiện tiên quyết tới Evaluate Service
   └── điều phối nghiệp vụ tới node khoa
         ├── registration-service CNTT (port 3001) ── Node DB CNTT
         ├── registration-service KT   (port 3002) ── Node DB KT
         └── registration-service CK   (port 3003) ── Node DB CK
+
+Evaluate Service (port 3004): chấm điểm và kiểm tra điều kiện tiên quyết
 
 Shared DB (NeonDB): metadata, tài khoản, và bản đồng bộ đăng ký
 Kafka (tùy chọn): sự kiện đăng ký, giữ chỗ, hủy
@@ -40,6 +45,7 @@ Trình duyệt gọi các API qua Gateway. Gateway gửi mã sinh viên tới no
 | Thư mục/tệp | Trách nhiệm |
 |---|---|
 | `auth-service/server.js` | Express Gateway, phục vụ frontend, xác thực session, aggregator và API đăng ký |
+| `evaluate-service/` | API chấm điểm sinh viên và kiểm tra điều kiện tiên quyết |
 | `auth-service/config/db.js` | Pool kết nối Shared DB và các Node DB |
 | `auth-service/controllers/` | Xử lý đăng nhập và dữ liệu tài khoản |
 | `auth-service/routes/` | Các route xác thực và người dùng |
@@ -86,9 +92,11 @@ Copy-Item .env.example .env
 | `NODE_KT_URL` | PostgreSQL connection string cho Node DB KT |
 | `NODE_CK_URL` | PostgreSQL connection string cho Node DB CK |
 | `AUTH_SERVICE_PORT` | Cổng Gateway; mặc định `3000` |
+| `EVALUATE_SERVICE_PORT` | Cổng Evaluate Service; mặc định `3004` |
 | `NODE_CNTT_URL_INTERNAL` | URL Gateway gọi node CNTT; mặc định `http://localhost:3001` |
 | `NODE_KT_URL_INTERNAL` | URL Gateway gọi node KT; mặc định `http://localhost:3002` |
 | `NODE_CK_URL_INTERNAL` | URL Gateway gọi node CK; mặc định `http://localhost:3003` |
+| `EVALUATE_SERVICE_URL` | URL Gateway gọi Evaluate Service; mặc định `http://localhost:3004` |
 | `SESSION_SECRET` | Khóa ký session; dùng chuỗi ngẫu nhiên và không chia sẻ công khai |
 | `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker; tùy chọn |
 | `KAFKA_USER`, `KAFKA_PASSWORD` | Thông tin xác thực Kafka; tùy chọn |
@@ -117,15 +125,19 @@ Tại thư mục gốc:
 npm install
 npm install --prefix auth-service
 npm install --prefix registration-service
+npm install --prefix evaluate-service
 npm start
 ```
 
 Mở `http://localhost:3000`. Dừng các dịch vụ bằng `Ctrl+C`.
 
-Có thể chạy riêng theo hai terminal:
+Nếu terminal đang ở thư mục cha chứa `phan_tan`, có thể chạy `npm start` ngay tại đó; lệnh sẽ chuyển tiếp tới scripts khởi động toàn hệ thống trong thư mục `phan_tan`.
+
+Có thể chạy riêng theo các terminal:
 
 ```powershell
 npm run start:reg
+npm run start:evaluate
 npm run start:auth
 ```
 
@@ -133,8 +145,9 @@ Các scripts trong `package.json`:
 
 | Lệnh | Tác dụng |
 |---|---|
-| `npm start` | Chạy Gateway và ba node |
+| `npm start` | Chạy Gateway, Evaluate Service và ba node |
 | `npm run start:auth` | Chạy Gateway |
+| `npm run start:evaluate` | Chạy Evaluate Service |
 | `npm run start:reg` | Chạy cả ba node |
 | `npm run start:cntt` | Chạy node CNTT |
 | `npm run start:kt` | Chạy node KT |
@@ -150,6 +163,8 @@ Các scripts trong `package.json`:
 3. `POST /api/registration/confirm-all` lấy tất cả lớp `PENDING`, xác nhận chúng trên các node liên quan và cập nhật trạng thái `CONFIRMED` ở Shared DB.
 4. `POST /api/registration/cancel` chuyển đăng ký thành `CANCELLED`, hoàn lại chỗ ở node và đồng bộ Shared DB.
 5. Hệ thống giới hạn tổng tín chỉ giữ chỗ/đã xác nhận ở mức 18. Lịch học chỉ hiển thị lớp `CONFIRMED` và không cung cấp thao tác sửa.
+6. Tài khoản có vai trò `GIANG_VIEN` nhập/sửa điểm 0–10 (bước 0,1) cho sinh viên đã xác nhận lớp. Theo yêu cầu hiện tại, mọi tài khoản giảng viên có thể chấm/sửa điểm ở tất cả lớp. Điểm từ 4,0 được ghi trạng thái `DAT`; điểm thấp hơn ghi `KHONG_DAT`.
+7. Khi đăng ký hoặc xác nhận, Gateway đối chiếu điểm `DAT` của môn tiên quyết với `diem_toi_thieu`. Môn `SONG_HANH` cũng được chấp nhận nếu sinh viên đang đăng ký môn đó trong cùng học kỳ và năm học.
 
 Node ghi outbox event trong transaction đăng ký. Event có thể được gửi tới Kafka sau khi transaction hoàn tất.
 
@@ -172,8 +187,11 @@ Các endpoint bên dưới được gọi qua `http://localhost:3000`. Endpoint 
 | `POST` | `/api/registration/register` | Giữ chỗ lớp, body `{ "ma_lop": "..." }` |
 | `POST` | `/api/registration/confirm-all` | Xác nhận tất cả lớp đang giữ chỗ |
 | `POST` | `/api/registration/cancel` | Hủy lớp, body `{ "ma_lop": "..." }` |
+| `GET` | `/api/grades` | Danh sách sinh viên đã xác nhận lớp, chỉ `GIANG_VIEN` |
+| `GET` | `/api/grades/:ma_sv/prerequisite-courses` | Các lớp môn tiên quyết của sinh viên, chỉ `GIANG_VIEN` |
+| `POST` | `/api/grades` | Lưu/sửa điểm, body `{ "ma_sv": "...", "ma_lop": "...", "diem_so": 8.5 }`, chỉ `GIANG_VIEN` |
 
-Các node cũng expose `/health` và API đăng ký dưới `/api/registration`; đây là API nội bộ mà Gateway gọi.
+Các node cũng expose `/health` và API đăng ký dưới `/api/registration`; Evaluate Service expose API nội bộ chấm điểm và kiểm tra tiên quyết. Gateway gọi các dịch vụ này và bảo vệ API chấm điểm bằng session cùng quyền `GIANG_VIEN`.
 
 ## 10. Dữ liệu demo và xử lý sự cố
 
