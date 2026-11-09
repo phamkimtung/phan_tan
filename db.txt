@@ -151,6 +151,29 @@ CREATE TABLE processed_event (
     processed_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (nguon_node, event_id, consumer)
 );
+
+-- 11. Bảng read-model đăng ký đồng bộ bất đồng bộ từ các Node Khoa
+--     (Sync Service ghi từ Kafka event; Gateway chỉ đọc/không ghi khi SHARED_SYNC_MODE=kafka)
+CREATE TABLE dang_ky_hoc_phan (
+    ma_sv           VARCHAR(20) NOT NULL,
+    ma_lhp          VARCHAR(30) NOT NULL,
+    ma_mon          VARCHAR(20),
+    ma_khoa         VARCHAR(10),
+    hoc_ky          VARCHAR(10),
+    nam_hoc         VARCHAR(10),
+    ngay_dang_ky    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    trang_thai      VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+                    CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
+    thoi_gian_huy   TIMESTAMP,
+    source_node     VARCHAR(50),
+    last_event_id   BIGINT,
+    synced_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (ma_sv, ma_lhp)
+);
+CREATE INDEX idx_shared_dk_sv ON dang_ky_hoc_phan(ma_sv);
+CREATE INDEX idx_shared_dk_lhp ON dang_ky_hoc_phan(ma_lhp);
+CREATE INDEX idx_shared_dk_trang_thai ON dang_ky_hoc_phan(trang_thai);
+
 -- ============================================================
 -- NODE KHOA SCHEMA (mẫu cho CNTT — đổi mã khoa cho node khác)
 -- ============================================================

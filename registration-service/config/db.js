@@ -4,7 +4,7 @@ const path = require('path');
 const candidateModules = [
     path.join(__dirname, '../node_modules'),
     path.join(__dirname, '../../auth-service/node_modules'),
-    path.join(__dirname, '../../../node_modules'),
+    path.join(__dirname, '../../node_modules'),
 ];
 for (const p of candidateModules) {
     if (fs.existsSync(p)) module.paths.push(p);

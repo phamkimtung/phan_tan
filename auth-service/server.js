@@ -7,6 +7,17 @@ if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = 'phan_tan_default_session_secret_2026';
 }
 
+// Cách đồng bộ Shared DB:
+// - kafka (mặc định khi có KAFKA_BOOTSTRAP_SERVERS): Gateway KHÔNG ghi trực tiếp;
+//   Sync Service tiêu thụ event từ Kafka để cập nhật Shared DB (eventual consistency).
+// - sync: Gateway ghi trực tiếp như hành vi cũ.
+// - dual: ghi trực tiếp + vẫn phát event qua Kafka (thời gian chuyển đổi).
+const KAFKA_CONFIGURED = Boolean(process.env.KAFKA_BOOTSTRAP_SERVERS);
+const SHARED_SYNC_MODE = String(
+    process.env.SHARED_SYNC_MODE || (KAFKA_CONFIGURED ? 'kafka' : 'sync')
+).toLowerCase();
+const DIRECT_SHARED_SYNC = SHARED_SYNC_MODE === 'sync' || SHARED_SYNC_MODE === 'dual';
+
 const express = require('express');
 const session = require('express-session');
 const { pools } = require('./config/db');
@@ -103,6 +114,9 @@ function normalizeArray(payload) {
 }
 
 async function syncSharedRegistrations(maSv, registrations, status = null) {
+    // Chế độ kafka: Sync Service chịu trách nhiệm ghi Shared DB.
+    if (!DIRECT_SHARED_SYNC) return;
+
     for (const registration of registrations) {
         const registrationStatus = status || registration.trang_thai;
         if (!['PENDING', 'CONFIRMED', 'CANCELLED'].includes(registrationStatus)) continue;
@@ -538,6 +552,8 @@ app.get('/api/health', async (req, res) => {
         out.evaluateService = `fail: ${err.message}`;
     }
 
+    out.sharedSyncMode = SHARED_SYNC_MODE;
+
     res.json(out);
 });
 
@@ -548,4 +564,5 @@ app.listen(PORT, () => {
     console.log(`🔗 Nodes:`);
     Object.entries(NODE_CONFIG).forEach(([k, v]) => console.log(`   - ${k}: ${v}${REG_PATH}`));
     console.log(`🔗 Evaluate Service: ${EVALUATE_SERVICE_URL}`);
+    console.log(`🔁 Shared DB sync mode: ${SHARED_SYNC_MODE}${DIRECT_SHARED_SYNC ? ' (Gateway ghi trực tiếp)' : ' (qua Kafka consumer)'}`);
 });

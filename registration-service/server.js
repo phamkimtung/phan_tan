@@ -6,7 +6,7 @@ const path = require('path');
 const candidateModules = [
     path.join(__dirname, 'node_modules'),
     path.join(__dirname, '../auth-service/node_modules'),
-    path.join(__dirname, '../../node_modules'),
+    path.join(__dirname, '../node_modules'),
 ];
 for (const p of candidateModules) {
     if (fs.existsSync(p)) module.paths.push(p);
@@ -14,22 +14,23 @@ for (const p of candidateModules) {
 
 const dotenv = require('dotenv');
 
-// Tải biến môi trường
-const envCandidates = [
-    path.join(__dirname, '.env'),
-    path.join(__dirname, '../auth-service/.env'),
-    path.join(__dirname, '../../.env'),
-];
-for (const envPath of envCandidates) {
-    if (fs.existsSync(envPath)) {
-        dotenv.config({ path: envPath });
-        break;
-    }
+// Tải biến môi trường: ưu tiên .env ở thư mục gốc dự án.
+// (__dirname = registration-service, nên thư mục gốc là '../')
+// Không override biến do npm/cross-env truyền vào (NODE_NAME, PORT...).
+const rootEnvPath = path.join(__dirname, '../.env');
+const serviceEnvPath = path.join(__dirname, '.env');
+if (fs.existsSync(rootEnvPath)) {
+    dotenv.config({ path: rootEnvPath });
+}
+if (fs.existsSync(serviceEnvPath)) {
+    dotenv.config({ path: serviceEnvPath, override: true });
 }
 
 const express = require('express');
 const { pools } = require('./config/db');
 const registrationRoutes = require('./routes/registrationRoutes');
+const { isKafkaEnabled, topicForNode, disconnectProducer } = require('./config/kafka');
+const { startOutboxPublisher, stopOutboxPublisher } = require('./services/outboxPublisher');
 
 const app = express();
 
@@ -67,11 +68,30 @@ app.get('/health', async (req, res) => {
         }
     }
 
+    let outboxPending = null;
+    const nodePool = pools[(process.env.NODE_NAME || 'CNTT').toLowerCase()];
+    if (nodePool) {
+        try {
+            const result = await nodePool.query(
+                `SELECT COUNT(*)::int AS pending FROM outbox_event WHERE trang_thai = 'PENDING'`
+            );
+            outboxPending = result.rows[0].pending;
+        } catch (e) {
+            outboxPending = `fail: ${e.message}`;
+        }
+    }
+
     res.json({
         service: 'Course Registration Microservice',
         status: 'UP',
         port: process.env.PORT || 3001,
+        node: (process.env.NODE_NAME || 'CNTT').toUpperCase(),
         databases: dbStatus,
+        kafka: {
+            enabled: isKafkaEnabled(),
+            topic: topicForNode(process.env.NODE_NAME || 'CNTT'),
+        },
+        outboxPending,
         timestamp: new Date().toISOString(),
     });
 });
@@ -98,12 +118,24 @@ app.get('/', (req, res) => {
 
 // ====== KHỞI CHẠY SERVER ======
 const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`=======================================================`);
     console.log(`🚀 REGISTRATION MICROSERVICE đang chạy tại:`);
     console.log(`👉 http://localhost:${PORT}`);
     console.log(`   Health Check: http://localhost:${PORT}/health`);
     console.log(`=======================================================`);
+    startOutboxPublisher();
 });
+
+async function shutdown(signal) {
+    console.log(`\n[${signal}] Đang dừng node ${process.env.NODE_NAME || 'CNTT'}...`);
+    server.close();
+    await stopOutboxPublisher();
+    await disconnectProducer();
+    process.exit(0);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 module.exports = app;

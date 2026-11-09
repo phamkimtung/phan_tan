@@ -1,7 +1,23 @@
 // registration-service/controllers/registrationController.js
 const crypto = require('crypto');
 const { pool, NODE_NAME } = require('../config/db');
-const { sendKafkaEvent } = require('../config/kafka');
+
+// Payload outbox dùng chung: chứa đủ dữ liệu để consumer ghi projection sang Shared DB.
+function buildOutboxPayload(registration) {
+    return {
+        ma_gd: registration.ma_gd,
+        ma_sv: registration.ma_sv,
+        ma_lop: registration.ma_lop,
+        ma_mon: registration.ma_mon,
+        ma_khoa: registration.ma_khoa || NODE_NAME,
+        hoc_ky: registration.hoc_ky,
+        nam_hoc: registration.nam_hoc,
+        trang_thai: registration.trang_thai,
+        thoi_gian_dang_ky: registration.thoi_gian_dang_ky || new Date().toISOString(),
+        thoi_gian_huy: registration.thoi_gian_huy || null,
+        node: NODE_NAME,
+    };
+}
 
 // ============================================================
 // 1. Lấy danh sách lớp đang mở (cho Aggregator gọi)
@@ -115,7 +131,7 @@ async function internalRegister(req, res) {
 
         // Lấy thông tin lớp + kiểm tra tồn tại
         const infoRes = await client.query(`
-            SELECT ma_mon, hoc_ky, nam_hoc, trang_thai
+            SELECT ma_mon, ma_khoa, hoc_ky, nam_hoc, trang_thai
             FROM lop_hoc_phan WHERE ma_lop = $1
         `, [ma_lop]);
         if (infoRes.rowCount === 0) {
@@ -167,27 +183,31 @@ async function internalRegister(req, res) {
         }
 
         // Ghi slot đang giữ; hoàn tất đăng ký bằng thao tác xác nhận hàng loạt.
-        await client.query(`
+        const inserted = await client.query(`
             INSERT INTO dang_ky_hoc_phan
                 (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai, han_giu_cho)
             VALUES ($1, $2, $3, $4, $5, 'PENDING', NULL)
+            RETURNING thoi_gian_dang_ky
         `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
 
-        // Outbox event (cùng transaction)
+        // Outbox event (cùng transaction) — Outbox Publisher sẽ đẩy lên Kafka.
         await client.query(`
             INSERT INTO outbox_event
                 (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-            VALUES ('DANG_KY', $1, 'REG_HELD', $2::jsonb, 'PENDING')
-        `, [maGd, JSON.stringify({ ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME })]);
+            VALUES ('DANG_KY', $1, 'COURSE_HELD', $2::jsonb, 'PENDING')
+        `, [maGd, JSON.stringify(buildOutboxPayload({
+            ma_gd: maGd,
+            ma_sv: maSv,
+            ma_lop,
+            ma_mon: info.ma_mon,
+            ma_khoa: info.ma_khoa,
+            hoc_ky: info.hoc_ky,
+            nam_hoc: info.nam_hoc,
+            trang_thai: 'PENDING',
+            thoi_gian_dang_ky: inserted.rows[0]?.thoi_gian_dang_ky,
+        }))]);
 
         await client.query('COMMIT');
-
-        // Bắn Kafka (fire-and-forget, không block response)
-        sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
-            event_type: 'COURSE_HELD',
-            ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME,
-            timestamp: new Date().toISOString(),
-        }).catch(e => console.error('[Kafka]', e.message));
 
         return res.json({
             ok: true,
@@ -219,11 +239,13 @@ async function internalConfirmBatch(req, res) {
     try {
         await client.query('BEGIN');
         const registrations = await client.query(`
-            SELECT ma_gd, ma_lop, trang_thai
-            FROM dang_ky_hoc_phan
-            WHERE ma_sv = $1 AND ma_lop = ANY($2::varchar[])
-              AND trang_thai IN ('PENDING','CONFIRMED')
-            FOR UPDATE
+            SELECT dk.ma_gd, dk.ma_lop, dk.trang_thai, dk.hoc_ky, dk.nam_hoc,
+                   dk.thoi_gian_dang_ky, l.ma_mon, l.ma_khoa
+            FROM dang_ky_hoc_phan dk
+            JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
+            WHERE dk.ma_sv = $1 AND dk.ma_lop = ANY($2::varchar[])
+              AND dk.trang_thai IN ('PENDING','CONFIRMED')
+            FOR UPDATE OF dk
         `, [maSv, maLops]);
 
         if (registrations.rowCount !== maLops.length) {
@@ -241,20 +263,21 @@ async function internalConfirmBatch(req, res) {
             await client.query(`
                 INSERT INTO outbox_event
                     (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-                VALUES ('DANG_KY', $1, 'REG_CONFIRMED', $2::jsonb, 'PENDING')
-            `, [row.ma_gd, JSON.stringify({
-                ma_gd: row.ma_gd, ma_sv: maSv, ma_lop: row.ma_lop, node: NODE_NAME,
-            })]);
+                VALUES ('DANG_KY', $1, 'COURSE_REGISTERED', $2::jsonb, 'PENDING')
+            `, [row.ma_gd, JSON.stringify(buildOutboxPayload({
+                ma_gd: row.ma_gd,
+                ma_sv: maSv,
+                ma_lop: row.ma_lop,
+                ma_mon: row.ma_mon,
+                ma_khoa: row.ma_khoa,
+                hoc_ky: row.hoc_ky,
+                nam_hoc: row.nam_hoc,
+                trang_thai: 'CONFIRMED',
+                thoi_gian_dang_ky: row.thoi_gian_dang_ky,
+            }))]);
         }
 
         await client.query('COMMIT');
-        for (const row of pending) {
-            sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
-                event_type: 'COURSE_REGISTERED',
-                ma_gd: row.ma_gd, ma_sv: maSv, ma_lop: row.ma_lop, node: NODE_NAME,
-                timestamp: new Date().toISOString(),
-            }).catch(e => console.error('[Kafka]', e.message));
-        }
 
         return res.json({
             ok: true,
@@ -287,14 +310,21 @@ async function internalCancel(req, res) {
     try {
         await client.query('BEGIN');
 
-        // Chỉ UPDATE khi đang PENDING/CONFIRMED -> rowCount=0 nếu gửi lặp
+        // Chỉ UPDATE khi đang PENDING/CONFIRMED -> rowCount=0 nếu gửi lặp.
+        // Dùng CTE để lấy luôn thông tin môn/khoa cho payload outbox.
         const cancelRes = await client.query(`
-            UPDATE dang_ky_hoc_phan
-            SET trang_thai    = 'CANCELLED',
-                thoi_gian_huy = CURRENT_TIMESTAMP
-            WHERE ma_sv = $1 AND ma_lop = $2
-              AND trang_thai IN ('PENDING','CONFIRMED')
-            RETURNING ma_gd
+            WITH cancelled AS (
+                UPDATE dang_ky_hoc_phan
+                SET trang_thai    = 'CANCELLED',
+                    thoi_gian_huy = CURRENT_TIMESTAMP
+                WHERE ma_sv = $1 AND ma_lop = $2
+                  AND trang_thai IN ('PENDING','CONFIRMED')
+                RETURNING ma_gd, ma_lop, hoc_ky, nam_hoc,
+                          thoi_gian_dang_ky, thoi_gian_huy
+            )
+            SELECT c.*, l.ma_mon, l.ma_khoa
+            FROM cancelled c
+            JOIN lop_hoc_phan l ON l.ma_lop = c.ma_lop
         `, [maSv, ma_lop]);
 
         if (cancelRes.rowCount === 0) {
@@ -302,7 +332,8 @@ async function internalCancel(req, res) {
             return res.status(404).json({ error: 'Không có đăng ký còn hiệu lực để hủy.' });
         }
 
-        const maGd = cancelRes.rows[0].ma_gd;
+        const registration = cancelRes.rows[0];
+        const maGd = registration.ma_gd;
 
         // Hoàn slot (đồng thời 2 cột để thỏa CHECK)
         await client.query(`
@@ -314,20 +345,25 @@ async function internalCancel(req, res) {
             WHERE ma_lop = $1
         `, [ma_lop]);
 
-        // Outbox
+        // Outbox — publisher sẽ đẩy COURSE_CANCELLED lên Kafka.
         await client.query(`
             INSERT INTO outbox_event
                 (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-            VALUES ('DANG_KY', $1, 'REG_CANCELLED', $2::jsonb, 'PENDING')
-        `, [maGd, JSON.stringify({ ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME })]);
+            VALUES ('DANG_KY', $1, 'COURSE_CANCELLED', $2::jsonb, 'PENDING')
+        `, [maGd, JSON.stringify(buildOutboxPayload({
+            ma_gd: registration.ma_gd,
+            ma_sv: maSv,
+            ma_lop: registration.ma_lop,
+            ma_mon: registration.ma_mon,
+            ma_khoa: registration.ma_khoa,
+            hoc_ky: registration.hoc_ky,
+            nam_hoc: registration.nam_hoc,
+            trang_thai: 'CANCELLED',
+            thoi_gian_dang_ky: registration.thoi_gian_dang_ky,
+            thoi_gian_huy: registration.thoi_gian_huy,
+        }))]);
 
         await client.query('COMMIT');
-
-        sendKafkaEvent(`node-${NODE_NAME.toLowerCase()}-events`, {
-            event_type: 'COURSE_CANCELLED',
-            ma_gd: maGd, ma_sv: maSv, ma_lop, node: NODE_NAME,
-            timestamp: new Date().toISOString(),
-        }).catch(e => console.error('[Kafka]', e.message));
 
         return res.json({ ok: true, message: `Hủy đăng ký lớp ${ma_lop} thành công.` });
     } catch (err) {

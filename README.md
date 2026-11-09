@@ -26,16 +26,30 @@ pha_tan/
 ├── registration-service/              # Service 2: Microservice Đăng Ký Học Phần Theo Node (3001, 3002, 3003)
 │   ├── config/
 │   │   ├── db.js                      # Kết nối cơ sở dữ liệu riêng của Node (CNTT, KT, CK)
-│   │   └── kafka.js                   # Phát sự kiện giao dịch đăng ký lên Apache Kafka topic
+│   │   └── kafka.js                   # Kafka client (SSL/SASL) cho Outbox Publisher
 │   ├── controllers/
-│   │   └── registrationController.js  # Transaction ACID (FOR UPDATE), kiểm tra sĩ số, trùng lịch
+│   │   └── registrationController.js  # Transaction ACID (FOR UPDATE), ghi outbox event
 │   ├── middlewares/
 │   │   └── authHeader.js              # Nhận diện ngữ cảnh sinh viên từ Gateway header
 │   ├── routes/
 │   │   └── registrationRoutes.js      # /api/registration/(classes, register, cancel, my-classes...)
+│   ├── services/
+│   │   └── outboxPublisher.js         # Quét outbox_event và publish lên Kafka
 │   ├── init-db.js                     # Script nạp dữ liệu mẫu theo NODE_NAME (CNTT, KT, CK)
 │   ├── server.js                      # Express server chạy đa thực thể theo NODE_NAME & PORT
 │   └── package.json                   # Dependencies riêng của registration-service
+│
+├── sync-service/                      # Service 3: Kafka Consumer đồng bộ Shared DB (port 3005)
+│   ├── config/
+│   │   ├── db.js                      # Kết nối Shared DB
+│   │   └── kafka.js                   # Consumer Kafka (SSL/SASL)
+│   ├── services/
+│   │   ├── registrationProjection.js  # Idempotent upsert read-model + dedupe event
+│   │   └── syncConsumer.js            # Đọc topic node-*-events, commit offset sau DB commit
+│   ├── migrations/001_shared_sync.sql # DDL read-model dang_ky_hoc_phan + processed_event
+│   ├── migrate.js                     # Chạy migration Shared DB
+│   ├── create-topics.js               # Tạo topic Kafka
+│   └── server.js                      # Health endpoint + khởi động consumer
 │
 ├── frontend/                          # Giao Diện Web SPA Client
 │   ├── css/
@@ -110,6 +124,8 @@ Hệ thống phân chia dữ liệu theo 2 cấp độ:
                                                         │ - node-ck-events              │
                                                         └───────────────────────────────┘
 ```
+
+**Đồng bộ Shared DB (Eventual Consistency):** Node Khoa ghi outbox trong cùng transaction nghiệp vụ. Outbox Publisher đẩy event lên Kafka; **Sync Service** (port 3005) tiêu thụ event, dedupe bằng `processed_event` và upsert read-model `dang_ky_hoc_phan` trên Shared DB. Gateway trả kết quả ngay, không chờ Shared DB. Chi tiết xem [`KAFKA_SYNC.md`](KAFKA_SYNC.md).
 
 ---
 
@@ -254,8 +270,10 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 
 | Lệnh | Chức năng |
 | :--- | :--- |
-| `npm start` | Chạy đồng thời Auth Service (3000) và toàn bộ 3 Node (3001, 3002, 3003) |
+| `npm start` | Chạy đồng thời Auth Service (3000), Evaluate (3004), Sync Service (3005) và toàn bộ 3 Node (3001, 3002, 3003) |
 | `npm run start:auth` | Khởi chạy Auth Service & Gateway tại port 3000 |
+| `npm run start:evaluate` | Khởi chạy Evaluate Service tại port 3004 |
+| `npm run start:sync` | Khởi chạy Sync Service (Kafka consumer) tại port 3005 |
 | `npm run start:reg` | Khởi chạy cùng lúc 3 Node phân tán (CNTT, KT, CK) qua concurrently |
 | `npm run start:cntt` | Khởi chạy node CNTT (Port 3001) |
 | `npm run start:kt` | Khởi chạy node KT (Port 3002) |
