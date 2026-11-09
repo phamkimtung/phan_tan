@@ -11,7 +11,19 @@ for (const p of candidateModules) {
 }
 
 const { Pool } = require('pg');
-const pgOpts = { ssl: { rejectUnauthorized: false } };
+
+// Giới hạn pool để tránh "connection storm" lên Neon khi traffic tăng vọt.
+// Neon của mỗi node chỉ nên nhận một số kết nối nhất định từ mỗi process.
+const pgOpts = {
+    ssl: { rejectUnauthorized: false },
+    max: Number(process.env.PG_POOL_MAX || 10),
+    idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
+    connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),
+    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 15000),
+    query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 15000),
+    keepAlive: true,
+    application_name: `registration-${(process.env.NODE_NAME || 'CNTT').toUpperCase()}`,
+};
 
 // Mỗi tiến trình node đại diện ĐÚNG 1 khoa (CNTT | KT | CK)
 const NODE_NAME = (process.env.NODE_NAME || 'CNTT').toUpperCase();

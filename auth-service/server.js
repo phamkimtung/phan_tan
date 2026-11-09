@@ -21,6 +21,8 @@ const DIRECT_SHARED_SYNC = SHARED_SYNC_MODE === 'sync' || SHARED_SYNC_MODE === '
 const express = require('express');
 const session = require('express-session');
 const { pools } = require('./config/db');
+const { initRedis, closeRedis, redisInfo, getRedis, withTimeout } = require('../shared/redis');
+const { rateLimit, createAdmission } = require('./lib/guards');
 
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
@@ -111,6 +113,86 @@ function normalizeArray(payload) {
     if (Array.isArray(payload)) return payload;
     if (payload && Array.isArray(payload.data)) return payload.data;
     return [];
+}
+
+// ==================== CHỐNG QUÁ TẢI ====================
+const REGISTER_RATE_LIMIT = Number(process.env.REGISTER_RATE_LIMIT || 5);
+const REGISTER_RATE_WINDOW_SEC = Number(process.env.REGISTER_RATE_WINDOW_SEC || 10);
+const WRITE_RATE_LIMIT = Number(process.env.WRITE_RATE_LIMIT || 10);
+const REGISTER_MAX_INFLIGHT = Number(process.env.REGISTER_MAX_INFLIGHT || 200);
+const CLASS_META_TTL_SEC = Math.max(5, Number(process.env.CLASS_META_TTL_SEC || 30));
+
+const registerRateLimit = rateLimit({
+    scope: 'register',
+    limit: REGISTER_RATE_LIMIT,
+    windowSec: REGISTER_RATE_WINDOW_SEC,
+});
+const writeRateLimit = rateLimit({
+    scope: 'write',
+    limit: WRITE_RATE_LIMIT,
+    windowSec: REGISTER_RATE_WINDOW_SEC,
+});
+const admission = createAdmission({ maxConcurrent: REGISTER_MAX_INFLIGHT });
+
+// ==================== ĐỊNH TUYẾN LỚP NHANH ====================
+// Trước đây mỗi lần đăng ký/hủy, Gateway tải TOÀN BỘ lớp của cả 3 node rồi
+// mới tìm 1 lớp. Với hàng nghìn request, đó là lượng truy vấn khổng lồ.
+// resolveTargetClass chỉ lấy đúng lớp cần dùng và cache metadata ở Redis.
+async function isProbablyFull(maLop) {
+    const redis = getRedis();
+    if (!redis) return false;
+    try {
+        const raw = await withTimeout(redis.get(`slot:avail:${maLop}`), 300, 'slotGate');
+        return raw !== null && raw !== undefined && Number(raw) <= 0;
+    } catch {
+        return false;
+    }
+}
+
+async function resolveTargetClass(maLop) {
+    const key = `catalog:class:${maLop}`;
+    const redis = getRedis();
+
+    if (redis) {
+        try {
+            const raw = await withTimeout(redis.get(key), 500, 'classMeta');
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && parsed.ma_lop) return parsed;
+            }
+        } catch {
+            // Bỏ qua cache, hỏi node.
+        }
+    }
+
+    const results = await Promise.allSettled(
+        Object.keys(NODE_CONFIG).map(node =>
+            fetchNode(node, `${REG_PATH}/classes/${encodeURIComponent(maLop)}`)
+        )
+    );
+
+    let target = null;
+    for (const result of results) {
+        if (result.status !== 'fulfilled' || !result.value) continue;
+        const row = result.value.data || result.value;
+        if (row && row.ma_lop === maLop) {
+            target = row;
+            break;
+        }
+    }
+
+    if (target && redis) {
+        try {
+            await withTimeout(
+                redis.set(key, JSON.stringify(target), { EX: CLASS_META_TTL_SEC }),
+                500,
+                'classMetaSet',
+            );
+        } catch {
+            // Cache best-effort.
+        }
+    }
+    return target;
 }
 
 async function syncSharedRegistrations(maSv, registrations, status = null) {
@@ -308,7 +390,7 @@ app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
 });
 
 // ==================== 5. ROUTER: ĐĂNG KÝ ====================
-app.post('/api/registration/register', requireAuth, async (req, res) => {
+app.post('/api/registration/register', requireAuth, registerRateLimit, admission, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 
@@ -316,6 +398,16 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
+        // Chặn sớm tại Gateway: lớp đã hết chỗ theo bộ đếm Redis thì không
+        // cần gọi DB/Evaluate/node nữa. Đây là van xả chính khi hàng nghìn
+        // sinh viên cùng tranh slot cuối.
+        if (await isProbablyFull(ma_lop)) {
+            return res.status(409).json({
+                error: 'Lớp đã hết chỗ.',
+                code: 'CLASS_FULL',
+            });
+        }
+
         // A. Lấy lớp đã đăng ký (check trùng lịch)
         const myResults = await Promise.all(
             Object.keys(NODE_CONFIG).map(node =>
@@ -327,17 +419,8 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
         );
         const allMy = myResults.flat();
 
-        // B. Lấy toàn bộ lớp để tìm lớp đích
-        const allResults = await Promise.all(
-            Object.keys(NODE_CONFIG).map(node =>
-                fetchNode(node, `${REG_PATH}/classes`)
-                    .then(normalizeArray)
-                    .catch(() => [])
-            )
-        );
-        const allClasses = allResults.flat();
-
-        const target = allClasses.find(c => c.ma_lop === ma_lop);
+        // B. Chỉ lấy đúng lớp đích (cache Redis + endpoint nhẹ theo PK)
+        const target = await resolveTargetClass(ma_lop);
         if (!target) return res.status(404).json({ error: 'Lớp không tồn tại.' });
 
         const prerequisiteResult = await getPrerequisiteError(maSv, target, allMy);
@@ -400,7 +483,7 @@ app.post('/api/registration/register', requireAuth, async (req, res) => {
 });
 
 // ==================== 6. ROUTER: XÁC NHẬN TẤT CẢ SLOT ĐANG GIỮ ====================
-app.post('/api/registration/confirm-all', requireAuth, async (req, res) => {
+app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, async (req, res) => {
     const maSv = req.session.user.ma_sv;
     const confirmed = [];
 
@@ -478,7 +561,7 @@ app.post('/api/registration/confirm-all', requireAuth, async (req, res) => {
 });
 
 // ==================== 7. ROUTER: HỦY ====================
-app.post('/api/registration/cancel', requireAuth, async (req, res) => {
+app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 
@@ -486,16 +569,7 @@ app.post('/api/registration/cancel', requireAuth, async (req, res) => {
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
-        const allResults = await Promise.all(
-            Object.keys(NODE_CONFIG).map(node =>
-                fetchNode(node, `${REG_PATH}/classes`)
-                    .then(normalizeArray)
-                    .catch(() => [])
-            )
-        );
-        const allClasses = allResults.flat();
-
-        const target = allClasses.find(c => c.ma_lop === ma_lop);
+        const target = await resolveTargetClass(ma_lop);
         if (!target) return res.status(404).json({ error: 'Không tìm thấy lớp.' });
 
         const targetNode = (target.ma_khoa || '').toUpperCase();
@@ -553,16 +627,28 @@ app.get('/api/health', async (req, res) => {
     }
 
     out.sharedSyncMode = SHARED_SYNC_MODE;
+    out.redis = redisInfo();
 
     res.json(out);
 });
 
 // ==================== KHỞI CHẠY ====================
 const PORT = process.env.AUTH_SERVICE_PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
     console.log(`🚀 Auth Service & Gateway: http://localhost:${PORT}`);
     console.log(`🔗 Nodes:`);
     Object.entries(NODE_CONFIG).forEach(([k, v]) => console.log(`   - ${k}: ${v}${REG_PATH}`));
     console.log(`🔗 Evaluate Service: ${EVALUATE_SERVICE_URL}`);
     console.log(`🔁 Shared DB sync mode: ${SHARED_SYNC_MODE}${DIRECT_SHARED_SYNC ? ' (Gateway ghi trực tiếp)' : ' (qua Kafka consumer)'}`);
 });
+
+initRedis({ label: 'gateway' }).catch(() => null);
+
+async function shutdown(signal) {
+    console.log(`\n[${signal}] Đang dừng Gateway...`);
+    server.close();
+    await closeRedis();
+    process.exit(0);
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

@@ -31,6 +31,8 @@ const { pools } = require('./config/db');
 const registrationRoutes = require('./routes/registrationRoutes');
 const { isKafkaEnabled, topicForNode, disconnectProducer } = require('./config/kafka');
 const { startOutboxPublisher, stopOutboxPublisher } = require('./services/outboxPublisher');
+const { startSlotReconciler, stopSlotReconciler } = require('./services/slotReconciler');
+const { initRedis, closeRedis, redisInfo } = require('../shared/redis');
 
 const app = express();
 
@@ -91,6 +93,7 @@ app.get('/health', async (req, res) => {
             enabled: isKafkaEnabled(),
             topic: topicForNode(process.env.NODE_NAME || 'CNTT'),
         },
+        redis: redisInfo(),
         outboxPending,
         timestamp: new Date().toISOString(),
     });
@@ -109,6 +112,7 @@ app.get('/', (req, res) => {
             'GET  /api/registration/periods',
             'GET  /api/registration/courses',
             'GET  /api/registration/classes',
+            'GET  /api/registration/classes/:ma_lop',
             'POST /api/registration/register',
             'GET  /api/registration/my-classes',
             'POST /api/registration/cancel'
@@ -125,13 +129,21 @@ const server = app.listen(PORT, () => {
     console.log(`   Health Check: http://localhost:${PORT}/health`);
     console.log(`=======================================================`);
     startOutboxPublisher();
+
+    // Redis: tăng tốc + chống oversell. Nếu không kết nối được, hệ thống
+    // vẫn chạy bình thường với DB là chốt chặn cuối.
+    initRedis({ label: `registration/${process.env.NODE_NAME || 'CNTT'}` })
+        .catch(() => null)
+        .finally(() => startSlotReconciler());
 });
 
 async function shutdown(signal) {
     console.log(`\n[${signal}] Đang dừng node ${process.env.NODE_NAME || 'CNTT'}...`);
     server.close();
+    stopSlotReconciler();
     await stopOutboxPublisher();
     await disconnectProducer();
+    await closeRedis();
     process.exit(0);
 }
 

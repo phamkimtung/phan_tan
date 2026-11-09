@@ -17,6 +17,7 @@
     "express": "^5.3.0",
     "express-session": "^1.19.0",
     "pg": "^8.23.1",
+    "redis": "^4.7.0",
     "phan-tan-system": "file:.."
   }
 }

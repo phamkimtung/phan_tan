@@ -21,8 +21,13 @@
     "dev": "concurrently \"npm run dev:auth\" \"npm run dev:evaluate\" \"npm run dev:sync\" \"npm run dev:reg\"",
     "seed": "node seed.js",
     "migrate:shared": "node sync-service/migrate.js",
+    "migrate:reg": "cross-env NODE_NAME=CNTT node registration-service/migrate.js && cross-env NODE_NAME=KT node registration-service/migrate.js && cross-env NODE_NAME=CK node registration-service/migrate.js",
     "kafka:topics": "node sync-service/create-topics.js",
     "test:sync": "node --test sync-service/tests",
+    "verify:slot": "node scripts/verify-slot-lock.js",
+    "audit:slots": "node scripts/audit-slots.js",
+    "fix:slots": "node scripts/fix-slots.js",
+    "fix:slots:apply": "node scripts/fix-slots.js --apply",
     "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js"
   },
   "keywords": [
@@ -37,5 +42,8 @@
   "devDependencies": {
     "concurrently": "^10.0.6",
     "cross-env": "^10.1.0"
+  },
+  "dependencies": {
+    "redis": "^4.7.0"
   }
 }

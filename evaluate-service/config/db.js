@@ -1,6 +1,15 @@
 const { Pool } = require('pg');
 
-const pgOptions = { ssl: { rejectUnauthorized: false } };
+const pgOptions = {
+    ssl: { rejectUnauthorized: false },
+    max: Number(process.env.PG_POOL_MAX || 10),
+    idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
+    connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),
+    statement_timeout: Number(process.env.PG_STATEMENT_TIMEOUT_MS || 15000),
+    query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS || 15000),
+    keepAlive: true,
+    application_name: 'evaluate-service',
+};
 
 function createPool(connectionString, name) {
     if (!connectionString) {

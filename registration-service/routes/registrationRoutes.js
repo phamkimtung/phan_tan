@@ -5,6 +5,7 @@ const c = require('../controllers/registrationController');
 
 // Map đúng tên hàm trong controller (không có getClasses/getCourses/...)
 router.get('/classes', c.getInternalClasses);
+router.get('/classes/:ma_lop', c.getInternalClass);
 router.get('/my-classes', c.getInternalMyClasses);
 router.post('/register', c.internalRegister);
 router.post('/confirm-batch', c.internalConfirmBatch);

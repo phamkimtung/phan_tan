@@ -37,6 +37,7 @@ Evaluate Service (port 3004): chấm điểm và kiểm tra điều kiện tiên
 Sync Service (port 3005): consumer Kafka, đồng bộ bất đồng bộ đăng ký sang Shared DB
 Shared DB (NeonDB): metadata, tài khoản, và read-model đăng ký
 Kafka: sự kiện đăng ký, giữ chỗ, hủy (Outbox Pattern)
+Redis (Upstash): bộ đếm slot nguyên tử, khóa theo sinh viên, cache đọc và rate limit
 ```
 
 Trình duyệt gọi các API qua Gateway. Gateway gửi mã sinh viên tới node trong header `x-user-ma-sv`; không nên mở trực tiếp các node ra Internet.
@@ -78,6 +79,7 @@ Trình duyệt gọi các API qua Gateway. Gateway gửi mã sinh viên tới no
 - Node.js 18+ và npm.
 - Express cho HTTP API.
 - PostgreSQL/NeonDB cho lưu trữ dữ liệu.
+- Redis (Upstash) cho bộ đếm slot nguyên tử, khóa phân tán, cache đọc và rate limit.
 - `express-session` cho phiên đăng nhập.
 - KafkaJS cho Kafka nếu đã cấu hình thông tin broker.
 - Frontend viết bằng HTML/CSS/JavaScript thuần.
@@ -100,6 +102,17 @@ Copy-Item .env.example .env
 | `NODE_CNTT_URL` | PostgreSQL connection string cho Node DB CNTT |
 | `NODE_KT_URL` | PostgreSQL connection string cho Node DB KT |
 | `NODE_CK_URL` | PostgreSQL connection string cho Node DB CK |
+| `UPSTASH_REDIS_URL` | Redis URL (`rediss://...`) cho bộ đếm slot, khóa và cache |
+| `REDIS_ENABLED` | `true`/`false`; tắt Redis để fallback hoàn toàn về DB |
+| `SLOT_COUNTER_TTL_SEC` | TTL bộ đếm slot trên Redis; mặc định `21600` |
+| `SLOT_RECONCILE_INTERVAL_MS` | Chu kỳ đối soát bộ đếm slot với DB; mặc định `60000` |
+| `READ_CACHE_TTL_SEC` | TTL cache danh sách lớp; mặc định `2` giây |
+| `REGISTER_RATE_LIMIT` | Số lần đăng ký tối đa / sinh viên / cửa sổ; mặc định `5` |
+| `REGISTER_RATE_WINDOW_SEC` | Độ dài cửa sổ rate limit; mặc định `10` giây |
+| `REGISTER_MAX_INFLIGHT` | Số request ghi xử lý đồng thời tối đa tại Gateway; mặc định `200` |
+| `PG_POOL_MAX` | Số kết nối tối đa mỗi process tới Neon; mặc định `10` |
+| `DB_LOCK_TIMEOUT_MS` | Thời gian chờ khóa trong transaction; mặc định `3000` |
+| `DB_STATEMENT_TIMEOUT_MS` | Giới hạn thời gian một câu lệnh trong transaction; mặc định `8000` |
 | `AUTH_SERVICE_PORT` | Cổng Gateway; mặc định `3000` |
 | `EVALUATE_SERVICE_PORT` | Cổng Evaluate Service; mặc định `3004` |
 | `NODE_CNTT_URL_INTERNAL` | URL Gateway gọi node CNTT; mặc định `http://localhost:3001` |
@@ -130,8 +143,11 @@ Connection string và mật khẩu thật là bí mật. Không ghi chúng vào 
    ```powershell
    npm install --prefix sync-service
    npm run migrate:shared
+   npm run migrate:reg      # unique index + trigger chống oversell trên 3 Node DB
    npm run kafka:topics
    ```
+
+   Nếu `migrate:reg` báo có đăng ký trùng, chạy `npm run audit:slots` để xem chi tiết, sau đó `npm run fix:slots` (chạy thử) và `npm run fix:slots:apply` (ghi thật). Script giữ lại bản ghi `CONFIRMED`/mới nhất, hủy phần trùng và tính lại sĩ số từ dữ liệu thực tế.
 
 5. Chạy dữ liệu mẫu từ thư mục gốc nếu đang thiết lập môi trường phát triển:
 
@@ -182,6 +198,11 @@ Các scripts trong `package.json`:
 | `npm run start:ck` | Chạy node CK |
 | `npm run dev` | Chạy toàn hệ thống với Node watch mode |
 | `npm run migrate:shared` | Chạy migration read-model trên Shared DB |
+| `npm run migrate:reg` | Áp dụng unique index + trigger chống oversell cho cả ba Node DB |
+| `npm run audit:slots` | Kiểm tra (chỉ đọc) đăng ký trùng, oversell và lệch sĩ số |
+| `npm run fix:slots` | Chạy thử sửa dữ liệu slot (không ghi) |
+| `npm run fix:slots:apply` | Ghi thật: hủy bản ghi trùng và tính lại sĩ số |
+| `npm run verify:slot` | Kiểm chứng bộ đếm slot Redis bằng 50 request đồng thời |
 | `npm run kafka:topics` | Tạo topic `node-*-events` |
 | `npm run test:sync` | Unit test chuẩn hóa event |
 | `npm run seed` | Nạp dữ liệu mẫu Shared DB |
@@ -198,6 +219,12 @@ Các scripts trong `package.json`:
 7. Khi đăng ký hoặc xác nhận, Gateway đối chiếu điểm `DAT` của môn tiên quyết với `diem_toi_thieu`. Môn `SONG_HANH` cũng được chấp nhận nếu sinh viên đang đăng ký môn đó trong cùng học kỳ và năm học.
 
 Node ghi outbox event trong cùng transaction đăng ký. Outbox Publisher publish event lên Kafka, Sync Service tiêu thụ và upsert Shared DB; đây là mô hình eventual consistency. Nếu chưa cấu hình Kafka, đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp như trước.
+
+### Chống oversell và nghẽn DB khi traffic cao
+
+Khi hàng nghìn sinh viên cùng tranh slot cuối, node thử giữ "vé" bằng script Lua nguyên tử trên Redis; chỉ đúng số slot còn lại được đi tiếp vào transaction Neon, phần còn lại bị từ chối trong ~1ms. Gateway cũng chặn sớm nếu bộ đếm Redis báo lớp đã hết chỗ, trước khi gọi Evaluate Service hay các node.
+
+Transaction đăng ký dùng `UPDATE lop_hoc_phan ... WHERE si_so_con_lai > 0 AND si_so_da_dang_ky < si_so_toi_da`, unique index cho đăng ký còn hiệu lực `(ma_sv, ma_lop)` và trigger DB `trg_lop_slot_bounds`. Vì vậy kể cả khi Redis gặp sự cố hoặc dữ liệu cache bị lệch, PostgreSQL vẫn là chốt chặn cuối và không thể bán quá slot. Chi tiết xem [`CHONG_OVERSALE.md`](CHONG_OVERSALE.md).
 
 ## 9. API quan trọng
 
