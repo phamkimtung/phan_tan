@@ -162,3 +162,21 @@ Thiết kế **fail-open**:
 - Bộ đếm Redis chỉ là "vé vào cửa"; **DB luôn là nguồn sự thật**.
 - Job đối soát chạy mỗi 60 giây, tự sửa lệch do Redis restart hoặc request lỗi giữa chừng.
 - Không chạy migration trên dữ liệu thật khi chưa sao lưu. File SQL có sẵn câu kiểm tra dữ liệu trùng ở đầu tệp.
+
+## 10. Chống Lost Update và Deadlock
+
+Sau khi đã chống oversell, hệ thống còn xử lý hai lỗi đồng thời ở tầng ghi:
+
+- **Lost Update**: dùng phép ghi tương đối, cột `version` + trigger, và compare-and-set
+  trên trạng thái đăng ký.
+- **Deadlock**: khóa theo thứ tự cố định (lớp → đăng ký → outbox) và tự retry khi
+  PostgreSQL báo `40P01` / `40001` / `55P03`.
+
+Chi tiết và cách kiểm chứng: xem [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
+
+```powershell
+npm run migrate:reg        # thêm cột/trigger (idempotent)
+npm run audit:concurrency  # kiểm tra cấu trúc DB
+npm run verify:locks       # kiểm chứng lost update bằng transaction thật
+npm run test:reg           # unit test retry deadlock
+```

@@ -16,6 +16,17 @@ const LOCK_TTL_MS = Number(process.env.STUDENT_LOCK_TTL_MS || 5000);
 const DB_LOCK_TIMEOUT_MS = Number(process.env.DB_LOCK_TIMEOUT_MS || 3000);
 const DB_STATEMENT_TIMEOUT_MS = Number(process.env.DB_STATEMENT_TIMEOUT_MS || 8000);
 
+// Số lần thử lại khi gặp deadlock/serialization conflict. Mỗi lần chờ
+// ngắn và có jitter để hai transaction không đụng nhau lần nữa.
+const TX_RETRY_MAX_ATTEMPTS = Math.max(1, Number(process.env.DEADLOCK_RETRY_MAX || 3));
+const TX_RETRY_BASE_MS = Math.max(1, Number(process.env.DEADLOCK_RETRY_BASE_MS || 20));
+
+// 40P01: deadlock_detected, 40001: serialization_failure,
+// 55P03: lock_not_available (lock_timeout ngắn). Cả ba đều an toàn để thử lại
+// vì transaction chưa commit. 57014 (statement_timeout) KHÔNG thử lại.
+const RETRYABLE_TX_CODES = new Set(['40P01', '40001', '55P03']);
+
+
 const UNLOCK_LUA = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
@@ -84,9 +95,52 @@ function isOverloadError(err) {
     return ['55P03', '57014', '40001', '40P01'].includes(err.code);
 }
 
+function isRetryableConflict(err) {
+    return Boolean(err && RETRYABLE_TX_CODES.has(err.code));
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Chạy lại một transaction khi PostgreSQL báo deadlock / serialization failure
+ * / lock_timeout ngắn. fn phải tự mở connection, BEGIN, COMMIT/ROLLBACK và
+ * release connection trong finally — nhờ vậy mỗi lần thử là một transaction mới.
+ *
+ * @param {(attempt:number) => Promise<any>} fn
+ * @param {{maxAttempts?:number, onRetry?:(err:Error, attempt:number)=>void}} [options]
+ */
+async function withTransactionRetry(fn, options = {}) {
+    const maxAttempts = Math.max(1, Number(options.maxAttempts || TX_RETRY_MAX_ATTEMPTS));
+    let lastError;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+            return await fn(attempt);
+        } catch (err) {
+            lastError = err;
+            if (!isRetryableConflict(err) || attempt >= maxAttempts) break;
+
+            // Exponential backoff nhẹ + jitter: tránh cả hai transaction
+            // thử lại đúng cùng một thời điểm và đụng nhau lần nữa.
+            const delay = TX_RETRY_BASE_MS * (2 ** (attempt - 1))
+                + Math.floor(Math.random() * TX_RETRY_BASE_MS);
+            if (typeof options.onRetry === 'function') {
+                options.onRetry(err, attempt);
+            }
+            await sleep(delay);
+        }
+    }
+
+    throw lastError;
+}
+
 module.exports = {
     withStudentLock,
+    withTransactionRetry,
     beginTransaction,
     lockStudentTx,
     isOverloadError,
+    isRetryableConflict,
 };

@@ -5,9 +5,11 @@ const slots = require('../lib/slotCounter');
 const cache = require('../lib/classCache');
 const {
     withStudentLock,
+    withTransactionRetry,
     beginTransaction,
     lockStudentTx,
     isOverloadError,
+    isRetryableConflict,
 } = require('../lib/concurrency');
 
 // Payload outbox dùng chung: chứa đủ dữ liệu để consumer ghi projection sang Shared DB.
@@ -255,163 +257,176 @@ async function internalRegister(req, res) {
     let outcome;
     try {
         outcome = await withStudentLock(maSv, async () => {
-        let held = reservedInRedis;
-        let committed = false;
-        const client = await pool.connect();
-
-        const releaseIfNeeded = async () => {
-            if (held) {
-                await slots.release(ma_lop, maSv);
+            // Vé Redis được giữ xuyên suốt các lần retry deadlock. Chỉ hoàn vé
+            // khi transaction thất bại hẳn hoặc bị từ chối nghiệp vụ.
+            let held = reservedInRedis;
+            const releaseHeld = async () => {
+                if (!held) return;
                 held = false;
-            }
-        };
-
-        try {
-            await beginTransaction(client);
-
-            // Serialize mọi thao tác cùng một sinh viên ở tầng DB.
-            await lockStudentTx(client, maSv);
-
-            const infoRes = await client.query(`
-                SELECT ma_mon, ma_khoa, hoc_ky, nam_hoc, trang_thai,
-                       si_so_toi_da, si_so_da_dang_ky, si_so_con_lai
-                FROM lop_hoc_phan WHERE ma_lop = $1
-            `, [ma_lop]);
-            if (infoRes.rowCount === 0) {
-                await client.query('ROLLBACK');
-                await releaseIfNeeded();
-                return { status: 404, body: { error: 'Lớp không tồn tại.' } };
-            }
-            const info = infoRes.rows[0];
-            if (info.trang_thai !== 'MO') {
-                await client.query('ROLLBACK');
-                await releaseIfNeeded();
-                return { status: 400, body: { error: 'Lớp đã đóng.' } };
-            }
-
-            // Chưa giữ vé (Redis chưa có bộ đếm / vừa lỗi) -> thử giữ với sĩ số DB.
-            if (!held) {
-                const gate = await slots.tryReserve(ma_lop, maSv, info.si_so_con_lai);
-                if (gate.decision === 'full') {
-                    await client.query('ROLLBACK');
-                    return { status: 409, body: { error: 'Lớp đã hết chỗ.', code: 'CLASS_FULL' } };
-                }
-                if (gate.decision === 'already') {
-                    await client.query('ROLLBACK');
-                    return {
-                        status: 409,
-                        body: { error: 'Bạn đã giữ chỗ lớp này rồi.', code: 'ALREADY_HELD' },
-                    };
-                }
-                held = gate.decision === 'reserved';
-            }
-
-            // Check đăng ký trùng lớp này
-            const dup = await client.query(`
-                SELECT 1 FROM dang_ky_hoc_phan
-                WHERE ma_sv = $1 AND ma_lop = $2
-                  AND trang_thai IN ('PENDING','CONFIRMED')
-            `, [maSv, ma_lop]);
-            if (dup.rowCount > 0) {
-                await client.query('ROLLBACK');
-                await releaseIfNeeded();
-                return { status: 409, body: { error: 'Bạn đã đăng ký lớp này rồi.' } };
-            }
-
-            // Check đăng ký trùng môn (cùng node)
-            const dupMon = await client.query(`
-                SELECT dk.ma_lop FROM dang_ky_hoc_phan dk
-                JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
-                WHERE dk.ma_sv = $1 AND l.ma_mon = $2
-                  AND dk.trang_thai IN ('PENDING','CONFIRMED')
-            `, [maSv, info.ma_mon]);
-            if (dupMon.rowCount > 0) {
-                await client.query('ROLLBACK');
-                await releaseIfNeeded();
-                return {
-                    status: 409,
-                    body: {
-                        error: `Bạn đã đăng ký môn ${info.ma_mon} ở lớp ${dupMon.rows[0].ma_lop}. Hãy hủy lớp cũ trước.`,
-                    },
-                };
-            }
-
-            // Reserve slot — atomic, điều kiện kép để không bao giờ vượt sĩ số.
-            const reserve = await client.query(`
-                UPDATE lop_hoc_phan
-                SET si_so_da_dang_ky = si_so_da_dang_ky + 1,
-                    si_so_con_lai    = si_so_con_lai    - 1,
-                    version          = version + 1,
-                    updated_at       = CURRENT_TIMESTAMP
-                WHERE ma_lop = $1
-                  AND trang_thai = 'MO'
-                  AND si_so_con_lai > 0
-                  AND si_so_da_dang_ky < si_so_toi_da
-                RETURNING ma_lop
-            `, [ma_lop]);
-            if (reserve.rowCount === 0) {
-                await client.query('ROLLBACK');
-                await releaseIfNeeded();
-                return { status: 409, body: { error: 'Lớp đã hết chỗ hoặc đã đóng.', code: 'CLASS_FULL' } };
-            }
-
-            // Ghi slot đang giữ; hoàn tất đăng ký bằng thao tác xác nhận hàng loạt.
-            const inserted = await client.query(`
-                INSERT INTO dang_ky_hoc_phan
-                    (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai, han_giu_cho)
-                VALUES ($1, $2, $3, $4, $5, 'PENDING', NULL)
-                RETURNING thoi_gian_dang_ky
-            `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
-
-            // Outbox event (cùng transaction) — Outbox Publisher sẽ đẩy lên Kafka.
-            await client.query(`
-                INSERT INTO outbox_event
-                    (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-                VALUES ('DANG_KY', $1, 'COURSE_HELD', $2::jsonb, 'PENDING')
-            `, [maGd, JSON.stringify(buildOutboxPayload({
-                ma_gd: maGd,
-                ma_sv: maSv,
-                ma_lop,
-                ma_mon: info.ma_mon,
-                ma_khoa: info.ma_khoa,
-                hoc_ky: info.hoc_ky,
-                nam_hoc: info.nam_hoc,
-                trang_thai: 'PENDING',
-                thoi_gian_dang_ky: inserted.rows[0]?.thoi_gian_dang_ky,
-            }))]);
-
-            await client.query('COMMIT');
-            committed = true;
-
-            return {
-                status: 200,
-                body: {
-                    ok: true,
-                    ma_gd: maGd,
-                    trang_thai: 'PENDING',
-                    message: `Đã giữ chỗ lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
-                },
+                await slots.release(ma_lop, maSv).catch(() => {});
             };
-        } catch (err) {
-            try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-            if (!committed) await releaseIfNeeded();
-            console.error('[internalRegister]', err);
-            if (err && err.code === '23505') {
-                return { status: 409, body: { error: 'Bạn đã đăng ký lớp này rồi.' } };
+
+            try {
+                return await withTransactionRetry(async (attempt) => {
+                    const client = await pool.connect();
+                    try {
+                        await beginTransaction(client);
+
+                        // Serialize mọi thao tác cùng một sinh viên ở tầng DB.
+                        await lockStudentTx(client, maSv);
+
+                        const infoRes = await client.query(`
+                            SELECT ma_mon, ma_khoa, hoc_ky, nam_hoc, trang_thai,
+                                   si_so_toi_da, si_so_da_dang_ky, si_so_con_lai
+                            FROM lop_hoc_phan WHERE ma_lop = $1
+                        `, [ma_lop]);
+                        if (infoRes.rowCount === 0) {
+                            await client.query('ROLLBACK');
+                            await releaseHeld();
+                            return { status: 404, body: { error: 'Lớp không tồn tại.' } };
+                        }
+                        const info = infoRes.rows[0];
+                        if (info.trang_thai !== 'MO') {
+                            await client.query('ROLLBACK');
+                            await releaseHeld();
+                            return { status: 400, body: { error: 'Lớp đã đóng.' } };
+                        }
+
+                        // Chưa giữ vé (Redis chưa có bộ đếm / vừa lỗi) -> thử giữ với sĩ số DB.
+                        if (!held) {
+                            const gate = await slots.tryReserve(ma_lop, maSv, info.si_so_con_lai);
+                            if (gate.decision === 'full') {
+                                await client.query('ROLLBACK');
+                                return { status: 409, body: { error: 'Lớp đã hết chỗ.', code: 'CLASS_FULL' } };
+                            }
+                            if (gate.decision === 'already') {
+                                await client.query('ROLLBACK');
+                                return {
+                                    status: 409,
+                                    body: { error: 'Bạn đã giữ chỗ lớp này rồi.', code: 'ALREADY_HELD' },
+                                };
+                            }
+                            held = gate.decision === 'reserved';
+                        }
+
+                        // Check đăng ký trùng lớp này
+                        const dup = await client.query(`
+                            SELECT 1 FROM dang_ky_hoc_phan
+                            WHERE ma_sv = $1 AND ma_lop = $2
+                              AND trang_thai IN ('PENDING','CONFIRMED')
+                        `, [maSv, ma_lop]);
+                        if (dup.rowCount > 0) {
+                            await client.query('ROLLBACK');
+                            await releaseHeld();
+                            return { status: 409, body: { error: 'Bạn đã đăng ký lớp này rồi.' } };
+                        }
+
+                        // Check đăng ký trùng môn (cùng node)
+                        const dupMon = await client.query(`
+                            SELECT dk.ma_lop FROM dang_ky_hoc_phan dk
+                            JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
+                            WHERE dk.ma_sv = $1 AND l.ma_mon = $2
+                              AND dk.trang_thai IN ('PENDING','CONFIRMED')
+                        `, [maSv, info.ma_mon]);
+                        if (dupMon.rowCount > 0) {
+                            await client.query('ROLLBACK');
+                            await releaseHeld();
+                            return {
+                                status: 409,
+                                body: {
+                                    error: `Bạn đã đăng ký môn ${info.ma_mon} ở lớp ${dupMon.rows[0].ma_lop}. Hãy hủy lớp cũ trước.`,
+                                },
+                            };
+                        }
+
+                        // Reserve slot — atomic, điều kiện kép để không bao giờ vượt sĩ số.
+                        // Đây là phép `col = col + 1` (không phải đọc lên rồi ghi đè),
+                        // nên hai transaction đồng thời không thể làm mất cập nhật của nhau.
+                        const reserve = await client.query(`
+                            UPDATE lop_hoc_phan
+                            SET si_so_da_dang_ky = si_so_da_dang_ky + 1,
+                                si_so_con_lai    = si_so_con_lai    - 1,
+                                version          = version + 1,
+                                updated_at       = CURRENT_TIMESTAMP
+                            WHERE ma_lop = $1
+                              AND trang_thai = 'MO'
+                              AND si_so_con_lai > 0
+                              AND si_so_da_dang_ky < si_so_toi_da
+                            RETURNING ma_lop
+                        `, [ma_lop]);
+                        if (reserve.rowCount === 0) {
+                            await client.query('ROLLBACK');
+                            await releaseHeld();
+                            return { status: 409, body: { error: 'Lớp đã hết chỗ hoặc đã đóng.', code: 'CLASS_FULL' } };
+                        }
+
+                        // Ghi slot đang giữ; hoàn tất đăng ký bằng thao tác xác nhận hàng loạt.
+                        const inserted = await client.query(`
+                            INSERT INTO dang_ky_hoc_phan
+                                (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai, han_giu_cho)
+                            VALUES ($1, $2, $3, $4, $5, 'PENDING', NULL)
+                            RETURNING thoi_gian_dang_ky
+                        `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
+
+                        // Outbox event (cùng transaction) — Outbox Publisher sẽ đẩy lên Kafka.
+                        await client.query(`
+                            INSERT INTO outbox_event
+                                (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+                            VALUES ('DANG_KY', $1, 'COURSE_HELD', $2::jsonb, 'PENDING')
+                        `, [maGd, JSON.stringify(buildOutboxPayload({
+                            ma_gd: maGd,
+                            ma_sv: maSv,
+                            ma_lop,
+                            ma_mon: info.ma_mon,
+                            ma_khoa: info.ma_khoa,
+                            hoc_ky: info.hoc_ky,
+                            nam_hoc: info.nam_hoc,
+                            trang_thai: 'PENDING',
+                            thoi_gian_dang_ky: inserted.rows[0]?.thoi_gian_dang_ky,
+                        }))]);
+
+                        await client.query('COMMIT');
+
+                        return {
+                            status: 200,
+                            body: {
+                                ok: true,
+                                ma_gd: maGd,
+                                trang_thai: 'PENDING',
+                                message: `Đã giữ chỗ lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
+                            },
+                        };
+                    } catch (err) {
+                        try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+                        console.error(`[internalRegister] attempt ${attempt}:`, err);
+
+                        // Deadlock / serialization / lock timeout: giữ nguyên vé Redis
+                        // và để withTransactionRetry chạy lại toàn bộ transaction.
+                        if (isRetryableConflict(err)) throw err;
+
+                        await releaseHeld();
+                        if (err && err.code === '23505') {
+                            return { status: 409, body: { error: 'Bạn đã đăng ký lớp này rồi.' } };
+                        }
+                        if (isOverloadError(err)) {
+                            return {
+                                status: 503,
+                                body: {
+                                    error: 'Lớp đang có quá nhiều người đăng ký cùng lúc, vui lòng thử lại.',
+                                    code: 'OVERLOADED',
+                                },
+                            };
+                        }
+                        return { status: 500, body: { error: 'Lỗi giao dịch: ' + err.message } };
+                    } finally {
+                        client.release();
+                    }
+                });
+            } catch (err) {
+                // Hết số lần retry hoặc lỗi không thể thử lại.
+                await releaseHeld();
+                throw err;
             }
-            if (isOverloadError(err)) {
-                return {
-                    status: 503,
-                    body: {
-                        error: 'Lớp đang có quá nhiều người đăng ký cùng lúc, vui lòng thử lại.',
-                        code: 'OVERLOADED',
-                    },
-                };
-            }
-            return { status: 500, body: { error: 'Lỗi giao dịch: ' + err.message } };
-        } finally {
-            client.release();
-        }
         });
     } catch (err) {
         console.error('[internalRegister] lỗi ngoài transaction:', err);
@@ -453,80 +468,97 @@ async function internalConfirmBatch(req, res) {
     let outcome;
     try {
         outcome = await withStudentLock(maSv, async () => {
-        const client = await pool.connect();
-        try {
-            await beginTransaction(client);
-            await lockStudentTx(client, maSv);
+            return withTransactionRetry(async (attempt) => {
+                const client = await pool.connect();
+                try {
+                    await beginTransaction(client);
+                    await lockStudentTx(client, maSv);
 
-            const registrations = await client.query(`
-                SELECT dk.ma_gd, dk.ma_lop, dk.trang_thai, dk.hoc_ky, dk.nam_hoc,
-                       dk.thoi_gian_dang_ky, l.ma_mon, l.ma_khoa
-                FROM dang_ky_hoc_phan dk
-                JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
-                WHERE dk.ma_sv = $1 AND dk.ma_lop = ANY($2::varchar[])
-                  AND dk.trang_thai IN ('PENDING','CONFIRMED')
-                FOR UPDATE OF dk
-            `, [maSv, maLops]);
+                    // ORDER BY ma_lop: mọi transaction khóa nhiều dòng theo CÙNG
+                    // một thứ tự, nên không thể tạo chu trình chờ nhau (deadlock).
+                    const registrations = await client.query(`
+                        SELECT dk.ma_gd, dk.ma_lop, dk.trang_thai, dk.hoc_ky, dk.nam_hoc,
+                               dk.thoi_gian_dang_ky, l.ma_mon, l.ma_khoa
+                        FROM dang_ky_hoc_phan dk
+                        JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
+                        WHERE dk.ma_sv = $1 AND dk.ma_lop = ANY($2::varchar[])
+                          AND dk.trang_thai IN ('PENDING','CONFIRMED')
+                        ORDER BY dk.ma_lop
+                        FOR UPDATE OF dk
+                    `, [maSv, maLops]);
 
-            if (registrations.rowCount !== maLops.length) {
-                await client.query('ROLLBACK');
-                return {
-                    status: 404,
-                    body: { error: 'Một hoặc nhiều lớp không có slot đang giữ để xác nhận.' },
-                };
-            }
+                    if (registrations.rowCount !== maLops.length) {
+                        await client.query('ROLLBACK');
+                        return {
+                            status: 404,
+                            body: { error: 'Một hoặc nhiều lớp không có slot đang giữ để xác nhận.' },
+                        };
+                    }
 
-            const pending = registrations.rows.filter(row => row.trang_thai === 'PENDING');
-            for (const row of pending) {
-                await client.query(`
-                    UPDATE dang_ky_hoc_phan
-                    SET trang_thai = 'CONFIRMED', han_giu_cho = NULL
-                    WHERE ma_gd = $1
-                `, [row.ma_gd]);
-                await client.query(`
-                    INSERT INTO outbox_event
-                        (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-                    VALUES ('DANG_KY', $1, 'COURSE_REGISTERED', $2::jsonb, 'PENDING')
-                `, [row.ma_gd, JSON.stringify(buildOutboxPayload({
-                    ma_gd: row.ma_gd,
-                    ma_sv: maSv,
-                    ma_lop: row.ma_lop,
-                    ma_mon: row.ma_mon,
-                    ma_khoa: row.ma_khoa,
-                    hoc_ky: row.hoc_ky,
-                    nam_hoc: row.nam_hoc,
-                    trang_thai: 'CONFIRMED',
-                    thoi_gian_dang_ky: row.thoi_gian_dang_ky,
-                }))]);
-            }
+                    const pending = registrations.rows.filter(row => row.trang_thai === 'PENDING');
+                    let confirmedCount = 0;
+                    for (const row of pending) {
+                        // Compare-and-set: chỉ chuyển PENDING -> CONFIRMED.
+                        // Nếu transaction khác đã hủy/xác nhận trước, rowCount = 0
+                        // và ta bỏ qua thay vì ghi đè trạng thái mới hơn.
+                        const updated = await client.query(`
+                            UPDATE dang_ky_hoc_phan
+                            SET trang_thai = 'CONFIRMED', han_giu_cho = NULL
+                            WHERE ma_gd = $1 AND trang_thai = 'PENDING'
+                            RETURNING version
+                        `, [row.ma_gd]);
+                        if (updated.rowCount === 0) continue;
+                        confirmedCount += 1;
 
-            await client.query('COMMIT');
+                        await client.query(`
+                            INSERT INTO outbox_event
+                                (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+                            VALUES ('DANG_KY', $1, 'COURSE_REGISTERED', $2::jsonb, 'PENDING')
+                        `, [row.ma_gd, JSON.stringify(buildOutboxPayload({
+                            ma_gd: row.ma_gd,
+                            ma_sv: maSv,
+                            ma_lop: row.ma_lop,
+                            ma_mon: row.ma_mon,
+                            ma_khoa: row.ma_khoa,
+                            hoc_ky: row.hoc_ky,
+                            nam_hoc: row.nam_hoc,
+                            trang_thai: 'CONFIRMED',
+                            thoi_gian_dang_ky: row.thoi_gian_dang_ky,
+                        }))]);
+                    }
 
-            return {
-                status: 200,
-                body: {
-                    ok: true,
-                    trang_thai: 'CONFIRMED',
-                    ma_lop: maLops,
-                    message: `Đã xác nhận ${pending.length} lớp tại khoa ${NODE_NAME}.`,
-                },
-            };
-        } catch (err) {
-            try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-            console.error('[internalConfirmBatch]', err);
-            if (isOverloadError(err)) {
-                return {
-                    status: 503,
-                    body: {
-                        error: 'Hệ thống đang quá tải, vui lòng thử lại.',
-                        code: 'OVERLOADED',
-                    },
-                };
-            }
-            return { status: 500, body: { error: 'Lỗi xác nhận đăng ký: ' + err.message } };
-        } finally {
-            client.release();
-        }
+                    await client.query('COMMIT');
+
+                    return {
+                        status: 200,
+                        body: {
+                            ok: true,
+                            trang_thai: 'CONFIRMED',
+                            ma_lop: maLops,
+                            message: `Đã xác nhận ${confirmedCount} lớp tại khoa ${NODE_NAME}.`,
+                        },
+                    };
+                } catch (err) {
+                    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.error(`[internalConfirmBatch] attempt ${attempt}:`, err);
+
+                    // Deadlock/serialization: chạy lại transaction từ đầu.
+                    if (isRetryableConflict(err)) throw err;
+
+                    if (isOverloadError(err)) {
+                        return {
+                            status: 503,
+                            body: {
+                                error: 'Hệ thống đang quá tải, vui lòng thử lại.',
+                                code: 'OVERLOADED',
+                            },
+                        };
+                    }
+                    return { status: 500, body: { error: 'Lỗi xác nhận đăng ký: ' + err.message } };
+                } finally {
+                    client.release();
+                }
+            });
         });
     } catch (err) {
         console.error('[internalConfirmBatch] lỗi ngoài transaction:', err);
@@ -566,87 +598,104 @@ async function internalCancel(req, res) {
     let outcome;
     try {
         outcome = await withStudentLock(maSv, async () => {
-        const client = await pool.connect();
-        try {
-            await beginTransaction(client);
-            await lockStudentTx(client, maSv);
+            return withTransactionRetry(async (attempt) => {
+                const client = await pool.connect();
+                try {
+                    await beginTransaction(client);
+                    await lockStudentTx(client, maSv);
 
-            // Chỉ UPDATE khi đang PENDING/CONFIRMED -> rowCount=0 nếu gửi lặp.
-            // Dùng CTE để lấy luôn thông tin môn/khoa cho payload outbox.
-            const cancelRes = await client.query(`
-                WITH cancelled AS (
-                    UPDATE dang_ky_hoc_phan
-                    SET trang_thai    = 'CANCELLED',
-                        thoi_gian_huy = CURRENT_TIMESTAMP
-                    WHERE ma_sv = $1 AND ma_lop = $2
-                      AND trang_thai IN ('PENDING','CONFIRMED')
-                    RETURNING ma_gd, ma_lop, hoc_ky, nam_hoc,
-                              thoi_gian_dang_ky, thoi_gian_huy
-                )
-                SELECT c.*, l.ma_mon, l.ma_khoa
-                FROM cancelled c
-                JOIN lop_hoc_phan l ON l.ma_lop = c.ma_lop
-            `, [maSv, ma_lop]);
+                    // THỨ TỰ KHÓA CỐ ĐỊNH: lớp học phần -> đăng ký -> outbox.
+                    // Register cũng khóa lớp trước rồi mới ghi đăng ký, nên hai
+                    // luồng không bao giờ giữ khóa theo chiều ngược nhau.
+                    const classRes = await client.query(`
+                        SELECT ma_mon, ma_khoa
+                        FROM lop_hoc_phan
+                        WHERE ma_lop = $1
+                        FOR UPDATE
+                    `, [ma_lop]);
+                    if (classRes.rowCount === 0) {
+                        await client.query('ROLLBACK');
+                        return { status: 404, body: { error: 'Lớp không tồn tại.' } };
+                    }
+                    const classInfo = classRes.rows[0];
 
-            if (cancelRes.rowCount === 0) {
-                await client.query('ROLLBACK');
-                return { status: 404, body: { error: 'Không có đăng ký còn hiệu lực để hủy.' } };
-            }
+                    // Compare-and-set trên trạng thái: chỉ hủy khi còn hiệu lực.
+                    // Gửi lặp hoặc bị transaction khác hủy trước -> rowCount = 0.
+                    const cancelRes = await client.query(`
+                        UPDATE dang_ky_hoc_phan
+                        SET trang_thai    = 'CANCELLED',
+                            thoi_gian_huy = CURRENT_TIMESTAMP
+                        WHERE ma_sv = $1 AND ma_lop = $2
+                          AND trang_thai IN ('PENDING','CONFIRMED')
+                        RETURNING ma_gd, ma_lop, hoc_ky, nam_hoc,
+                                  thoi_gian_dang_ky, thoi_gian_huy, version
+                    `, [maSv, ma_lop]);
 
-            const registration = cancelRes.rows[0];
-            const maGd = registration.ma_gd;
+                    if (cancelRes.rowCount === 0) {
+                        await client.query('ROLLBACK');
+                        return { status: 404, body: { error: 'Không có đăng ký còn hiệu lực để hủy.' } };
+                    }
 
-            // Hoàn slot (đồng thời 2 cột để thỏa CHECK)
-            await client.query(`
-                UPDATE lop_hoc_phan
-                SET si_so_da_dang_ky = si_so_da_dang_ky - 1,
-                    si_so_con_lai    = si_so_con_lai    + 1,
-                    version          = version + 1,
-                    updated_at       = CURRENT_TIMESTAMP
-                WHERE ma_lop = $1
-                  AND si_so_da_dang_ky > 0
-            `, [ma_lop]);
+                    const registration = cancelRes.rows[0];
+                    const maGd = registration.ma_gd;
 
-            // Outbox — publisher sẽ đẩy COURSE_CANCELLED lên Kafka.
-            await client.query(`
-                INSERT INTO outbox_event
-                    (aggregate_type, aggregate_id, event_type, payload, trang_thai)
-                VALUES ('DANG_KY', $1, 'COURSE_CANCELLED', $2::jsonb, 'PENDING')
-            `, [maGd, JSON.stringify(buildOutboxPayload({
-                ma_gd: registration.ma_gd,
-                ma_sv: maSv,
-                ma_lop: registration.ma_lop,
-                ma_mon: registration.ma_mon,
-                ma_khoa: registration.ma_khoa,
-                hoc_ky: registration.hoc_ky,
-                nam_hoc: registration.nam_hoc,
-                trang_thai: 'CANCELLED',
-                thoi_gian_dang_ky: registration.thoi_gian_dang_ky,
-                thoi_gian_huy: registration.thoi_gian_huy,
-            }))]);
+                    // Hoàn slot bằng phép trừ tương đối (atomic).
+                    // Trigger `trg_lop_a_derive_slots` sẽ tự tính lại
+                    // si_so_con_lai = si_so_toi_da - si_so_da_dang_ky.
+                    await client.query(`
+                        UPDATE lop_hoc_phan
+                        SET si_so_da_dang_ky = si_so_da_dang_ky - 1,
+                            si_so_con_lai    = si_so_con_lai    + 1,
+                            version          = version + 1,
+                            updated_at       = CURRENT_TIMESTAMP
+                        WHERE ma_lop = $1
+                          AND si_so_da_dang_ky > 0
+                    `, [ma_lop]);
 
-            await client.query('COMMIT');
+                    // Outbox — publisher sẽ đẩy COURSE_CANCELLED lên Kafka.
+                    await client.query(`
+                        INSERT INTO outbox_event
+                            (aggregate_type, aggregate_id, event_type, payload, trang_thai)
+                        VALUES ('DANG_KY', $1, 'COURSE_CANCELLED', $2::jsonb, 'PENDING')
+                    `, [maGd, JSON.stringify(buildOutboxPayload({
+                        ma_gd: registration.ma_gd,
+                        ma_sv: maSv,
+                        ma_lop: registration.ma_lop,
+                        ma_mon: classInfo.ma_mon,
+                        ma_khoa: classInfo.ma_khoa,
+                        hoc_ky: registration.hoc_ky,
+                        nam_hoc: registration.nam_hoc,
+                        trang_thai: 'CANCELLED',
+                        thoi_gian_dang_ky: registration.thoi_gian_dang_ky,
+                        thoi_gian_huy: registration.thoi_gian_huy,
+                    }))]);
 
-            return {
-                status: 200,
-                body: { ok: true, message: `Hủy đăng ký lớp ${ma_lop} thành công.` },
-            };
-        } catch (err) {
-            try { await client.query('ROLLBACK'); } catch { /* ignore */ }
-            console.error('[internalCancel]', err);
-            if (isOverloadError(err)) {
-                return {
-                    status: 503,
-                    body: {
-                        error: 'Hệ thống đang quá tải, vui lòng thử lại.',
-                        code: 'OVERLOADED',
-                    },
-                };
-            }
-            return { status: 500, body: { error: err.message } };
-        } finally {
-            client.release();
-        }
+                    await client.query('COMMIT');
+
+                    return {
+                        status: 200,
+                        body: { ok: true, message: `Hủy đăng ký lớp ${ma_lop} thành công.` },
+                    };
+                } catch (err) {
+                    try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+                    console.error(`[internalCancel] attempt ${attempt}:`, err);
+
+                    if (isRetryableConflict(err)) throw err;
+
+                    if (isOverloadError(err)) {
+                        return {
+                            status: 503,
+                            body: {
+                                error: 'Hệ thống đang quá tải, vui lòng thử lại.',
+                                code: 'OVERLOADED',
+                            },
+                        };
+                    }
+                    return { status: 500, body: { error: err.message } };
+                } finally {
+                    client.release();
+                }
+            });
         });
     } catch (err) {
         console.error('[internalCancel] lỗi ngoài transaction:', err);

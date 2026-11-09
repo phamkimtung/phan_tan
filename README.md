@@ -281,6 +281,15 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 | `npm run dev` | Chạy toàn bộ hệ thống dưới chế độ auto-reload (`--watch`) |
 | `npm run seed` | Chạy `seed.js` để nạp dữ liệu nền tảng vào Shared DB |
 | `npm run init:reg-db`| Chạy `registration-service/init-db.js` nạp dữ liệu mẫu cho cả 3 node |
+| `npm run migrate:reg` | Áp dụng migration chống oversell + chống Lost Update/Deadlock cho cả 3 node |
+| `npm run audit:slots` | Audit dữ liệu trùng/oversell/lệch sĩ số (chỉ đọc) |
+| `npm run audit:concurrency` | Audit cột `version`, trigger và tính nhất quán sĩ số (chỉ đọc) |
+| `npm run verify:slot` | Kiểm chứng bộ đếm slot Redis bằng request đồng thời |
+| `npm run verify:locks` | Kiểm chứng Lost Update bằng hai transaction đồng thời thật |
+| `npm run test:reg` | Unit test cơ chế retry deadlock (không cần DB) |
+
+> Chi tiết thiết kế và cách kiểm chứng: xem [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md)
+> và [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
 
 ---
 

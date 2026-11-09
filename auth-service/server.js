@@ -203,13 +203,36 @@ async function syncSharedRegistrations(maSv, registrations, status = null) {
         const registrationStatus = status || registration.trang_thai;
         if (!['PENDING', 'CONFIRMED', 'CANCELLED'].includes(registrationStatus)) continue;
 
+        // Upsert có điều kiện (compare-and-set theo trạng thái) để tránh LOST UPDATE:
+        // - Không cho một thao tác PENDING đến muộn ghi đè trạng thái CONFIRMED.
+        // - Không cho CONFIRMED "hồi sinh" một đăng ký đã CANCELLED.
+        // - CANCELLED -> PENDING vẫn được phép (sinh viên đăng ký lại lớp).
+        // Khi dùng Kafka (mặc định), hàm này không chạy; Sync Consumer đã có
+        // thêm last_event_id để chống event đến sai thứ tự.
         await pools.shared.query(`
             INSERT INTO dang_ky_hoc_phan
-                (ma_sv, ma_lhp, ma_mon, ngay_dang_ky, trang_thai)
-            VALUES ($1, $2, $3, COALESCE($4, CURRENT_TIMESTAMP), $5)
+                (ma_sv, ma_lhp, ma_mon, ngay_dang_ky, trang_thai, thoi_gian_huy)
+            VALUES (
+                $1, $2, $3, COALESCE($4, CURRENT_TIMESTAMP), $5,
+                CASE WHEN $5 = 'CANCELLED' THEN CURRENT_TIMESTAMP ELSE NULL END
+            )
             ON CONFLICT (ma_sv, ma_lhp) DO UPDATE
-            SET ma_mon = EXCLUDED.ma_mon,
-                trang_thai = EXCLUDED.trang_thai
+            SET ma_mon = COALESCE(EXCLUDED.ma_mon, dang_ky_hoc_phan.ma_mon),
+                trang_thai = EXCLUDED.trang_thai,
+                thoi_gian_huy = CASE
+                    WHEN EXCLUDED.trang_thai = 'CANCELLED'
+                        THEN COALESCE(dang_ky_hoc_phan.thoi_gian_huy, CURRENT_TIMESTAMP)
+                    ELSE NULL
+                END,
+                synced_at = CURRENT_TIMESTAMP
+            WHERE NOT (
+                    dang_ky_hoc_phan.trang_thai = 'CONFIRMED'
+                    AND EXCLUDED.trang_thai = 'PENDING'
+                  )
+              AND NOT (
+                    dang_ky_hoc_phan.trang_thai = 'CANCELLED'
+                    AND EXCLUDED.trang_thai = 'CONFIRMED'
+                  )
         `, [
             maSv,
             registration.ma_lop,

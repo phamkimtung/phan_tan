@@ -46,11 +46,18 @@ async function main() {
         return;
     }
 
-    // 2) Chạy migration.
-    const sqlPath = path.join(__dirname, 'migrations', '002_concurrency_safety.sql');
-    const sql = fs.readFileSync(sqlPath, 'utf8');
-    await pool.query(sql);
-    console.log(`✅ Đã áp dụng 002_concurrency_safety.sql cho Node ${NODE_NAME}`);
+    // 2) Chạy migration theo thứ tự. Mỗi file đều idempotent.
+    const migrationFiles = [
+        '002_concurrency_safety.sql',
+        '003_lost_update_deadlock.sql',
+    ];
+
+    for (const file of migrationFiles) {
+        const sqlPath = path.join(__dirname, 'migrations', file);
+        const sql = fs.readFileSync(sqlPath, 'utf8');
+        await pool.query(sql);
+        console.log(`✅ Đã áp dụng ${file} cho Node ${NODE_NAME}`);
+    }
 }
 
 main()

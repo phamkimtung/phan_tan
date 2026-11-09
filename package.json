@@ -24,8 +24,11 @@
     "migrate:reg": "cross-env NODE_NAME=CNTT node registration-service/migrate.js && cross-env NODE_NAME=KT node registration-service/migrate.js && cross-env NODE_NAME=CK node registration-service/migrate.js",
     "kafka:topics": "node sync-service/create-topics.js",
     "test:sync": "node --test sync-service/tests",
+    "test:reg": "node --test registration-service/tests",
     "verify:slot": "node scripts/verify-slot-lock.js",
+    "verify:locks": "node scripts/verify-lock-safety.js",
     "audit:slots": "node scripts/audit-slots.js",
+    "audit:concurrency": "node scripts/audit-concurrency-safety.js",
     "fix:slots": "node scripts/fix-slots.js",
     "fix:slots:apply": "node scripts/fix-slots.js --apply",
     "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js"
