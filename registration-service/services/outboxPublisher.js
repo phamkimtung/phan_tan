@@ -44,8 +44,11 @@ async function publishPendingBatch() {
     if (stopped || running || !isKafkaEnabled() || !pool) return;
     running = true;
 
-    const client = await pool.connect();
+    // pool.connect() có thể reject (DB mất kết nối, pool đóng...). Phải nằm
+    // trong try để không biến thành unhandledRejection làm chết process.
+    let client = null;
     try {
+        client = await pool.connect();
         await client.query('BEGIN');
 
         const { rows } = await client.query(`
@@ -77,19 +80,33 @@ async function publishPendingBatch() {
         await client.query('COMMIT');
         console.log(`[Outbox] ${NODE_NAME}: đã publish ${rows.length} event lên ${topic}`);
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        if (client) {
+            await client.query('ROLLBACK').catch(() => {});
+        }
         console.error(`[Outbox] ${NODE_NAME}: publish lỗi, sẽ thử lại:`, err.message);
     } finally {
-        client.release();
+        if (client) {
+            try {
+                client.release();
+            } catch (err) {
+                console.error(`[Outbox] ${NODE_NAME}: release connection lỗi:`, err.message);
+            }
+        }
         running = false;
     }
 }
 
 function scheduleNext() {
     if (stopped) return;
-    timer = setTimeout(async () => {
-        await publishPendingBatch();
-        scheduleNext();
+    timer = setTimeout(() => {
+        // .finally() đảm bảo luôn lên lịch lại, kể cả khi publishPendingBatch
+        // ném lỗi ngoài dự kiến. .catch() là chốt cuối để không có
+        // unhandledRejection nào thoát ra khỏi background job.
+        publishPendingBatch()
+            .catch(err => {
+                console.error(`[Outbox] ${NODE_NAME}: lỗi không mong đợi:`, err);
+            })
+            .finally(() => scheduleNext());
     }, POLL_INTERVAL_MS);
     // Không giữ event loop sống chỉ vì timer này.
     if (typeof timer.unref === 'function') timer.unref();

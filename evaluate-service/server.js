@@ -11,6 +11,13 @@ const {
     checkPrerequisitesBatch,
 } = require('./services/prerequisiteService');
 const {
+    installProcessGuards,
+    installHttpSafety,
+    createErrorHandler,
+    createRequestDeadline,
+    probeWithTimeout,
+} = require('../shared/runtime');
+const {
     getGradeStudents,
     getGradeRoster,
     getPrerequisiteCoursesForStudent,
@@ -28,6 +35,10 @@ app.use('/api', (req, res, next) => {
     });
     next();
 });
+app.use('/api', createRequestDeadline({
+    service: 'evaluate-service',
+    timeoutMs: Number(process.env.REQUEST_TIMEOUT_MS || 20000),
+}));
 
 function sendServiceError(res, err, routeName) {
     console.error(`[evaluate-service ${routeName}]`, err);
@@ -36,20 +47,19 @@ function sendServiceError(res, err, routeName) {
     });
 }
 
+// Liveness: chỉ kiểm tra chính process, không phụ thuộc DB.
+app.get('/health/live', (req, res) => {
+    res.json({ ok: true, service: 'evaluate-service', uptime: process.uptime() });
+});
+
 app.get('/health', async (req, res) => {
-    const databases = {};
-    for (const [name, pool] of Object.entries(pools)) {
-        if (!pool) {
-            databases[name] = 'not configured';
-            continue;
-        }
-        try {
-            await pool.query('SELECT 1');
-            databases[name] = 'ok';
-        } catch (err) {
-            databases[name] = `fail: ${err.message}`;
-        }
-    }
+    // Dò song song + hạn cứng: một DB treo không được làm health treo theo.
+    const probeMs = Math.max(300, Number(process.env.HEALTH_PROBE_TIMEOUT_MS || 1500));
+    const entries = await Promise.all(Object.entries(pools).map(async ([name, pool]) => [
+        name,
+        pool ? await probeWithTimeout(() => pool.query('SELECT 1'), probeMs) : 'not configured',
+    ]));
+    const databases = Object.fromEntries(entries);
 
     const healthy = databases.shared === 'ok'
         && databases.cntt !== 'not configured'
@@ -127,15 +137,21 @@ app.post('/api/evaluate/prerequisites/check-batch', async (req, res) => {
     }
 });
 
+// Lỗi route async / body-parser -> JSON thay vì làm sập process (Express 5
+// tự bắt rejection; middleware này là chốt cuối).
+app.use(createErrorHandler({ service: 'evaluate-service' }));
+
 const port = process.env.EVALUATE_SERVICE_PORT || 3004;
 const server = app.listen(port, () => {
     console.log(`[evaluate-service] Đang chạy tại http://localhost:${port}`);
 });
 
-async function closeServer() {
-    server.close();
-    await Promise.all(Object.values(pools).filter(Boolean).map(pool => pool.end()));
-}
+installHttpSafety(server);
 
-process.on('SIGINT', closeServer);
-process.on('SIGTERM', closeServer);
+installProcessGuards({
+    service: 'evaluate-service',
+    server,
+    onShutdown: async () => {
+        await Promise.all(Object.values(pools).filter(Boolean).map(pool => pool.end()));
+    },
+});

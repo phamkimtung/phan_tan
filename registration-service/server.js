@@ -33,6 +33,14 @@ const { isKafkaEnabled, topicForNode, disconnectProducer } = require('./config/k
 const { startOutboxPublisher, stopOutboxPublisher } = require('./services/outboxPublisher');
 const { startSlotReconciler, stopSlotReconciler } = require('./services/slotReconciler');
 const { initRedis, closeRedis, redisInfo } = require('../shared/redis');
+const {
+    installProcessGuards,
+    installHttpSafety,
+    createErrorHandler,
+    createRequestDeadline,
+    probeWithTimeout,
+    asyncHandler,
+} = require('../shared/runtime');
 
 const app = express();
 
@@ -47,6 +55,10 @@ app.use((req, res, next) => {
 });
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use(createRequestDeadline({
+    service: `registration/${process.env.NODE_NAME || 'CNTT'}`,
+    timeoutMs: Number(process.env.REQUEST_TIMEOUT_MS || 20000),
+}));
 
 // ====== LOGGING REQUEST ======
 app.use((req, res, next) => {
@@ -55,32 +67,36 @@ app.use((req, res, next) => {
 });
 
 // ====== HEALTH CHECK ======
-app.get('/health', async (req, res) => {
-    const dbStatus = {};
-    for (const [name, pool] of Object.entries(pools)) {
-        if (!pool) {
-            dbStatus[name] = 'not configured';
-            continue;
-        }
-        try {
-            await pool.query('SELECT 1');
-            dbStatus[name] = 'ok';
-        } catch (e) {
-            dbStatus[name] = 'fail: ' + e.message;
-        }
-    }
+// Liveness: chỉ kiểm tra process, dùng cho load balancer/supervisor.
+// Không phụ thuộc DB/Redis để một node chậm không bị "giết" oan.
+app.get('/health/live', (req, res) => {
+    res.json({
+        ok: true,
+        service: 'registration-service',
+        node: (process.env.NODE_NAME || 'CNTT').toUpperCase(),
+        uptime: process.uptime(),
+    });
+});
+
+app.get('/health', asyncHandler(async (req, res) => {
+    // Dò song song + hạn cứng: DB treo không được làm health treo theo.
+    const probeMs = Math.max(300, Number(process.env.HEALTH_PROBE_TIMEOUT_MS || 1500));
+    const entries = await Promise.all(Object.entries(pools).map(async ([name, pool]) => [
+        name,
+        pool ? await probeWithTimeout(() => pool.query('SELECT 1'), probeMs) : 'not configured',
+    ]));
+    const dbStatus = Object.fromEntries(entries);
 
     let outboxPending = null;
     const nodePool = pools[(process.env.NODE_NAME || 'CNTT').toLowerCase()];
     if (nodePool) {
-        try {
+        const probeResult = await probeWithTimeout(async () => {
             const result = await nodePool.query(
                 `SELECT COUNT(*)::int AS pending FROM outbox_event WHERE trang_thai = 'PENDING'`
             );
             outboxPending = result.rows[0].pending;
-        } catch (e) {
-            outboxPending = `fail: ${e.message}`;
-        }
+        }, probeMs);
+        if (probeResult !== 'ok') outboxPending = probeResult;
     }
 
     res.json({
@@ -97,7 +113,7 @@ app.get('/health', async (req, res) => {
         outboxPending,
         timestamp: new Date().toISOString(),
     });
-});
+}));
 
 // ====== ROUTES ======
 app.use('/api/registration', registrationRoutes);
@@ -121,6 +137,10 @@ app.get('/', (req, res) => {
 });
 
 // ====== KHỞI CHẠY SERVER ======
+// Lỗi route (kể cả async trên Express 4 đã được asyncHandler bọc) và lỗi
+// body-parser -> JSON, không làm sập process.
+app.use(createErrorHandler({ service: `registration/${process.env.NODE_NAME || 'CNTT'}` }));
+
 const PORT = process.env.PORT || 3001;
 const server = app.listen(PORT, () => {
     console.log(`=======================================================`);
@@ -137,17 +157,15 @@ const server = app.listen(PORT, () => {
         .finally(() => startSlotReconciler());
 });
 
-async function shutdown(signal) {
-    console.log(`\n[${signal}] Đang dừng node ${process.env.NODE_NAME || 'CNTT'}...`);
-    server.close();
-    stopSlotReconciler();
-    await stopOutboxPublisher();
-    await disconnectProducer();
-    await closeRedis();
-    process.exit(0);
-}
-
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+installHttpSafety(server);
+installProcessGuards({
+    service: `registration/${process.env.NODE_NAME || 'CNTT'}`,
+    server,
+    onShutdown: async () => {
+        stopSlotReconciler();
+        await stopOutboxPublisher();
+        await Promise.allSettled([disconnectProducer(), closeRedis()]);
+    },
+});
 
 module.exports = app;

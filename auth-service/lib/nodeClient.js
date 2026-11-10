@@ -23,6 +23,10 @@ const DEFAULT_EVALUATE_TIMEOUT_MS = Number(process.env.EVALUATE_TIMEOUT_MS || 20
 const DEFAULT_FAILURE_THRESHOLD = Number(process.env.NODE_BREAKER_FAILURES || 5);
 const DEFAULT_OPEN_MS = Number(process.env.NODE_BREAKER_OPEN_MS || 10000);
 const DEFAULT_HALF_OPEN_MAX = Number(process.env.NODE_BREAKER_HALF_OPEN_MAX || 1);
+// Bulkhead: giới hạn số lời gọi đồng thời tới mỗi service. Khi service chậm,
+// request xếp hàng sẽ dồn ứ; chặn sớm (503 SERVICE_BUSY) bảo vệ Gateway và
+// tránh khuếch đại tải sang service đang yếu.
+const DEFAULT_MAX_INFLIGHT = Math.max(1, Number(process.env.NODE_CLIENT_MAX_INFLIGHT || 32));
 
 const STATES = {
     CLOSED: 'CLOSED',
@@ -157,6 +161,7 @@ function createNodeClient({
     writeTimeoutMs = DEFAULT_WRITE_TIMEOUT_MS,
     evaluateTimeoutMs = DEFAULT_EVALUATE_TIMEOUT_MS,
     breaker = {},
+    maxInflight = DEFAULT_MAX_INFLIGHT,
     fetchImpl = globalThis.fetch,
 } = {}) {
     if (typeof fetchImpl !== 'function') {
@@ -164,6 +169,8 @@ function createNodeClient({
     }
 
     const breakers = new Map();
+    const inFlight = new Map();
+    const limitInflight = Math.max(1, Number(maxInflight) || DEFAULT_MAX_INFLIGHT);
     const defaults = {
         failureThreshold: breaker.failureThreshold,
         openMs: breaker.openMs,
@@ -178,8 +185,12 @@ function createNodeClient({
         return breakers.get(service);
     }
 
+    function inflightFor(service) {
+        return inFlight.get(service) || 0;
+    }
+
     /**
-     * Gọi một URL JSON với timeout + circuit breaker.
+     * Gọi một URL JSON với timeout + circuit breaker + bulkhead.
      *
      * @param {object} opts
      * @param {string} opts.service Tên service (dùng cho breaker/log)
@@ -201,6 +212,21 @@ function createNodeClient({
         signal,
     }) {
         const circuit = breakerFor(service);
+
+        // Bulkhead trước cả circuit breaker: service đang có quá nhiều lời gọi
+        // đồng thời thì từ chối ngay, không xếp thêm request vào hàng đợi.
+        // Lỗi này KHÔNG tính vào breaker (không phải service hỏng).
+        if (service && inflightFor(service) >= limitInflight) {
+            const err = createServiceError(
+                503,
+                `Dịch vụ ${service} đang quá tải (${limitInflight} lời gọi đồng thời). Vui lòng thử lại.`,
+                'SERVICE_BUSY',
+                service,
+            );
+            err.retryAfterMs = 200;
+            throw err;
+        }
+
         const gate = circuit ? circuit.tryAcquire() : { ok: true };
         if (!gate.ok) {
             const err = createServiceError(
@@ -238,6 +264,7 @@ function createNodeClient({
         }
 
         let outcome = null;
+        if (service) inFlight.set(service, inflightFor(service) + 1);
 
         try {
             const response = await fetchImpl(url, {
@@ -320,6 +347,11 @@ function createNodeClient({
         } finally {
             clearTimeout(timer);
             if (signal) signal.removeEventListener('abort', onCallerAbort);
+            if (service) {
+                const next = inflightFor(service) - 1;
+                if (next <= 0) inFlight.delete(service);
+                else inFlight.set(service, next);
+            }
             if (circuit) circuit.record(outcome);
         }
     }
@@ -371,7 +403,11 @@ function createNodeClient({
     function snapshot() {
         const services = {};
         for (const [name, circuit] of breakers.entries()) {
-            services[name] = circuit.snapshot();
+            services[name] = {
+                ...circuit.snapshot(),
+                inflight: inflightFor(name),
+                maxInflight: limitInflight,
+            };
         }
         return services;
     }
@@ -398,4 +434,5 @@ module.exports = {
     DEFAULT_READ_TIMEOUT_MS,
     DEFAULT_WRITE_TIMEOUT_MS,
     DEFAULT_EVALUATE_TIMEOUT_MS,
+    DEFAULT_MAX_INFLIGHT,
 };

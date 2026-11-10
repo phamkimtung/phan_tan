@@ -5,20 +5,27 @@ const express = require('express');
 const { sharedPool } = require('./config/db');
 const { isKafkaEnabled } = require('./config/kafka');
 const { startSyncConsumer, stopSyncConsumer, getSyncStats } = require('./services/syncConsumer');
+const {
+    installProcessGuards,
+    installHttpSafety,
+    createErrorHandler,
+    probeWithTimeout,
+    asyncHandler,
+} = require('../shared/runtime');
 
 const app = express();
 app.use(express.json());
 
-app.get('/health', async (req, res) => {
-    let sharedDb = 'not configured';
-    if (sharedPool) {
-        try {
-            await sharedPool.query('SELECT 1');
-            sharedDb = 'ok';
-        } catch (err) {
-            sharedDb = `fail: ${err.message}`;
-        }
-    }
+// Liveness: không phụ thuộc DB/Kafka.
+app.get('/health/live', (req, res) => {
+    res.json({ ok: true, service: 'sync-service', uptime: process.uptime() });
+});
+
+app.get('/health', asyncHandler(async (req, res) => {
+    const probeMs = Math.max(300, Number(process.env.HEALTH_PROBE_TIMEOUT_MS || 1500));
+    const sharedDb = sharedPool
+        ? await probeWithTimeout(() => sharedPool.query('SELECT 1'), probeMs)
+        : 'not configured';
 
     const consumer = getSyncStats();
     const healthy = sharedDb === 'ok' && (!isKafkaEnabled() || consumer.running);
@@ -30,7 +37,7 @@ app.get('/health', async (req, res) => {
         consumer,
         timestamp: new Date().toISOString(),
     });
-});
+}));
 
 app.get('/', (req, res) => {
     res.json({
@@ -39,6 +46,8 @@ app.get('/', (req, res) => {
         endpoints: ['GET /health'],
     });
 });
+
+app.use(createErrorHandler({ service: 'sync-service' }));
 
 const PORT = process.env.SYNC_SERVICE_PORT || 3005;
 const server = app.listen(PORT, async () => {
@@ -50,15 +59,14 @@ const server = app.listen(PORT, async () => {
     }
 });
 
-async function shutdown(signal) {
-    console.log(`\n[${signal}] Đang dừng Sync Service...`);
-    server.close();
-    await stopSyncConsumer();
-    if (sharedPool) await sharedPool.end().catch(() => {});
-    process.exit(0);
-}
-
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+installHttpSafety(server);
+installProcessGuards({
+    service: 'sync-service',
+    server,
+    onShutdown: async () => {
+        await stopSyncConsumer();
+        if (sharedPool) await sharedPool.end().catch(() => {});
+    },
+});
 
 module.exports = app;

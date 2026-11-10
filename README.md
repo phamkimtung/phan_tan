@@ -231,6 +231,10 @@ npm start
 - **Node KT Service**: Port `3002`
 - **Node CK Service**: Port `3003`
 
+> `concurrently` được cấu hình tự khởi động lại process khi một service thoát
+> bất thường (`--restart-tries -1 --restart-after 1000`). Nhờ vậy một lỗi code
+> không bắt được chỉ làm service đó khởi động lại, không kéo sập cả hệ thống.
+
 #### Cách 2: Chạy từng service trong các cửa sổ Terminal riêng biệt
 
 * **Terminal 1: Khởi chạy 3 Node Registration**
@@ -290,12 +294,15 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 | `npm run verify:tab-lock` | Kiểm chứng khóa tài khoản khi mở 2 tab |
 | `npm run test:auth` | Unit test timeout + circuit breaker của Gateway (không cần DB) |
 | `npm run test:evaluate` | Unit test logic điều kiện tiên quyết, kiểm tra đơn và batch |
+| `npm run test:runtime` | Unit test process guard, error middleware, bulkhead (không cần DB) |
 | `npm run verify:failover` | Kiểm chứng chống treo khi một node sập/treo |
+| `npm run verify:crash` | Kiểm chứng process thoát mã 1 khi có exception/rejection không bắt được |
 | `npm run test:reg` | Unit test cơ chế retry deadlock (không cần DB) |
 
 > Chi tiết thiết kế và cách kiểm chứng: xem [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md),
 > [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md),
-> [`CHONG_NODE_SAP.md`](./CHONG_NODE_SAP.md) và
+> [`CHONG_NODE_SAP.md`](./CHONG_NODE_SAP.md),
+> [`CHONG_CRASH_CASCADING.md`](./CHONG_CRASH_CASCADING.md) và
 > [`MON_TIEN_QUYET.md`](./MON_TIEN_QUYET.md).
 
 ---

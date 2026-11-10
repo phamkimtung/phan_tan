@@ -211,3 +211,38 @@ test('evaluate service dùng timeout riêng ngắn hơn write', async () => {
         await upstream.close();
     }
 });
+
+test('bulkhead: quá số lời gọi đồng thời thì trả SERVICE_BUSY ngay', async () => {
+    const upstream = await listen(() => {
+        // Treo để giữ slot in-flight.
+    });
+    try {
+        const client = makeClient(upstream.url, { maxInflight: 1 });
+
+        const first = client.callNode('CNTT', '/slow');
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        const startedAt = Date.now();
+        await assert.rejects(
+            () => client.callNode('CNTT', '/slow'),
+            (err) => {
+                assert.equal(err.status, 503);
+                assert.equal(err.code, 'SERVICE_BUSY');
+                return true;
+            },
+        );
+        assert.ok(Date.now() - startedAt < 100, 'phải từ chối tức thì, không xếp hàng');
+
+        // Lời gọi đầu timeout và trả slot; lần sau vẫn đi được (không mở mạch
+        // vì SERVICE_BUSY không phải lỗi service).
+        await assert.rejects(first, err => err.code === 'UPSTREAM_TIMEOUT');
+        await assert.rejects(
+            () => client.callNode('CNTT', '/slow'),
+            err => err.code === 'UPSTREAM_TIMEOUT',
+        );
+        assert.equal(client.snapshot()['node:CNTT'].state, 'CLOSED');
+        assert.equal(client.snapshot()['node:CNTT'].inflight, 0);
+    } finally {
+        await upstream.close();
+    }
+});

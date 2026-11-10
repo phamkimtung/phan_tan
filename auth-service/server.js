@@ -25,6 +25,11 @@ const { initRedis, closeRedis, redisInfo, getRedis, withTimeout } = require('../
 const { rateLimit, createAdmission } = require('./lib/guards');
 const { acquireLock } = require('../shared/lock');
 const { createNodeClient } = require('./lib/nodeClient');
+const {
+    installProcessGuards,
+    installHttpSafety,
+    createErrorHandler,
+} = require('../shared/runtime');
 
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
@@ -969,6 +974,12 @@ app.get('/api/health', async (req, res) => {
     res.json(out);
 });
 
+// ==================== XỬ LÝ LỖI TẬP TRUNG ====================
+// Express 5 tự chuyển rejection của route async về đây. Nhờ vậy một lỗi
+// nghiệp vụ/lập trình trong request chỉ trả 500 cho đúng request đó, không
+// làm sập cả process. Lỗi thật sự không bắt được vẫn do process guard xử lý.
+app.use(createErrorHandler({ service: 'auth-service' }));
+
 // ==================== KHỞI CHẠY ====================
 const PORT = process.env.AUTH_SERVICE_PORT || 3000;
 const server = app.listen(PORT, () => {
@@ -981,17 +992,19 @@ const server = app.listen(PORT, () => {
 });
 
 // Không giữ socket vô hạn khi client/service đối tác ngừng phản hồi.
-server.keepAliveTimeout = Number(process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS || 65000);
-server.headersTimeout = Number(process.env.HTTP_HEADERS_TIMEOUT_MS || 66000);
-server.requestTimeout = Math.max(30000, GATEWAY_REQUEST_TIMEOUT_MS + 5000);
+installHttpSafety(server, {
+    requestTimeoutMs: Math.max(30000, GATEWAY_REQUEST_TIMEOUT_MS + 5000),
+});
 
 initRedis({ label: 'gateway' }).catch(() => null);
 
-async function shutdown(signal) {
-    console.log(`\n[${signal}] Đang dừng Gateway...`);
-    server.close();
-    await closeRedis();
-    process.exit(0);
-}
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+// Lưới an toàn vòng đời process: SIGINT/SIGTERM, uncaughtException,
+// unhandledRejection, clientError, EADDRINUSE. Khi lỗi không cứu được,
+// thoát với mã 1 để concurrently/PM2 khởi động lại thay vì treo im lặng.
+installProcessGuards({
+    service: 'auth-service',
+    server,
+    onShutdown: async () => {
+        await closeRedis();
+    },
+});
