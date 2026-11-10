@@ -8,11 +8,10 @@
 //     để một request chậm không kéo sập cả pool kết nối Neon.
 //   - isOverloadError: nhận diện lỗi nghẽn để trả 503/429 thay vì treo.
 // ------------------------------------------------------------------
-const crypto = require('crypto');
-const { getRedis, runScript, withTimeout } = require('../../shared/redis');
+const { withLock } = require('../../shared/lock');
 
-const CMD_TIMEOUT_MS = Number(process.env.REDIS_CMD_TIMEOUT_MS || 800);
 const LOCK_TTL_MS = Number(process.env.STUDENT_LOCK_TTL_MS || 5000);
+const LOCK_WAIT_MS = Number(process.env.STUDENT_LOCK_WAIT_MS || 750);
 const DB_LOCK_TIMEOUT_MS = Number(process.env.DB_LOCK_TIMEOUT_MS || 3000);
 const DB_STATEMENT_TIMEOUT_MS = Number(process.env.DB_STATEMENT_TIMEOUT_MS || 8000);
 
@@ -27,47 +26,16 @@ const TX_RETRY_BASE_MS = Math.max(1, Number(process.env.DEADLOCK_RETRY_BASE_MS |
 const RETRYABLE_TX_CODES = new Set(['40P01', '40001', '55P03']);
 
 
-const UNLOCK_LUA = `
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-    return redis.call('DEL', KEYS[1])
-end
-return 0
-`;
-
 /**
  * @param {string} maSv
  * @param {(ctx:{locked:boolean}) => Promise<any>} fn
  * @returns {Promise<any>} kết quả của fn, hoặc { busy: true } nếu lock bị giữ.
  */
-async function withStudentLock(maSv, fn, { ttlMs = LOCK_TTL_MS } = {}) {
-    const c = getRedis();
-    // Redis không sẵn sàng: vẫn chạy, DB unique index + advisory lock bảo vệ.
-    if (!c || !maSv) return fn({ locked: false });
-
-    const key = `lock:student:${maSv}`;
-    const token = crypto.randomUUID();
-
-    try {
-        const ok = await withTimeout(
-            c.set(key, token, { NX: true, PX: ttlMs }),
-            CMD_TIMEOUT_MS,
-            'studentLock',
-        );
-        if (!ok) return { busy: true };
-    } catch {
-        // Fail-open: thà chịu thêm tải DB còn hơn chặn sinh viên.
-        return fn({ locked: false });
-    }
-
-    try {
-        return await fn({ locked: true });
-    } finally {
-        try {
-            await withTimeout(runScript(c, UNLOCK_LUA, [key], [token]), CMD_TIMEOUT_MS, 'studentUnlock');
-        } catch {
-            // Lock sẽ tự hết hạn theo TTL.
-        }
-    }
+async function withStudentLock(maSv, fn, { ttlMs = LOCK_TTL_MS, waitMs = LOCK_WAIT_MS } = {}) {
+    if (!maSv) return fn({ locked: false });
+    // Chờ tối đa waitMs: nếu tab khác đang xử lý cùng tài khoản, request này
+    // xếp hàng thay vì trả lỗi ngay. Hết thời gian chờ mới trả { busy: true }.
+    return withLock(`lock:student:${maSv}`, fn, { ttlMs, waitMs });
 }
 
 async function beginTransaction(client) {

@@ -1,5 +1,26 @@
 // frontend/js/dashboard.js
 document.addEventListener('DOMContentLoaded', async () => {
+    // Đồng bộ giữa các tab của cùng trình duyệt (xem frontend/js/tabSync.js).
+    const tabSync = window.XLinkTabSync;
+    const redirectToLogin = (reason) => {
+        const suffix = reason ? `?reason=${encodeURIComponent(reason)}` : '';
+        window.location.href = `/login.html${suffix}`;
+    };
+    const needsLogin = (response) => {
+        if (response.status !== 401) return false;
+        redirectToLogin('session-expired');
+        return true;
+    };
+
+    if (tabSync) {
+        tabSync.subscribe(message => {
+            // Tab khác vừa đăng xuất -> session dùng chung đã bị hủy.
+            if (message.type === 'session-ended') {
+                redirectToLogin('logged-out-other-tab');
+            }
+        });
+    }
+
     function formatDate(val) {
         return val ? new Date(val).toLocaleString('vi-VN') : '—';
     }
@@ -129,7 +150,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const regBox = document.getElementById('studentRegistrationBox');
         if (me.ma_sv && regBox) {
             regBox.style.display = 'block';
-            initRegistrationUI();
+            initRegistrationUI(me.ma_sv);
         }
         if (me.vai_tro === 'GIANG_VIEN') {
             const lecturerPanel = document.getElementById('lecturerGradesPanel');
@@ -330,7 +351,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         loadStudents();
     }
 
-    function initRegistrationUI() {
+    function initRegistrationUI(maSv) {
         const alertBox = document.getElementById('registrationAlert');
         const periodBadge = document.getElementById('registrationPeriodBadge');
         const myClassesTbody = document.getElementById('myClassesTableBody');
@@ -348,6 +369,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         let availableClasses = [];
         let activeDepartment = 'ALL';
         let registeredClassSet = new Set();
+
+        // Khóa thao tác giữa các tab của cùng tài khoản. Server vẫn là chốt
+        // chặn cuối, nhưng khóa này tránh việc 2 tab cùng gửi request và
+        // hiển thị lỗi khó hiểu cho người dùng.
+        const actionLockName = `registration:${maSv || 'anonymous'}`;
+        const notifyOtherTabs = (maLop) => {
+            if (tabSync) tabSync.broadcast('registration-changed', { maLop });
+        };
+
+        if (tabSync) {
+            tabSync.subscribe(message => {
+                if (message.type !== 'registration-changed') return;
+                showAlert('Dữ liệu vừa được cập nhật từ tab khác. Đang làm mới...');
+                loadRegistrationData();
+            });
+            // Quay lại tab sau khi tab khác thao tác -> đọc lại dữ liệu mới.
+            tabSync.onVisible(() => loadRegistrationData(), 2000);
+        }
 
         const departmentNames = {
             CNTT: 'Công nghệ thông tin',
@@ -597,21 +636,33 @@ document.addEventListener('DOMContentLoaded', async () => {
                 if (!button) return;
                 const maLop = button.getAttribute('data-malop');
                 if (!confirm(`Bạn có chắc muốn hủy đăng ký lớp ${maLop}?`)) return;
+
+                if (tabSync && !tabSync.acquireActionLock(actionLockName)) {
+                    showAlert('Tab khác đang thao tác trên tài khoản này. Vui lòng chờ trong giây lát.', true);
+                    return;
+                }
+
+                button.disabled = true;
                 try {
                     const response = await fetch('/api/registration/cancel', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ ma_lop: maLop })
                     });
+                    if (needsLogin(response)) return;
                     const result = await response.json();
                     if (response.ok) {
                         showAlert(result.message || 'Hủy lớp thành công!');
-                        loadRegistrationData();
+                        notifyOtherTabs(maLop);
+                        await loadRegistrationData();
                     } else {
                         showAlert(result.error || 'Lỗi khi hủy lớp.', true);
                     }
                 } catch {
                     showAlert('Lỗi kết nối tới server.', true);
+                } finally {
+                    button.disabled = false;
+                    if (tabSync) tabSync.releaseActionLock(actionLockName);
                 }
             });
         }
@@ -619,12 +670,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (btnConfirmAll) {
             btnConfirmAll.addEventListener('click', async () => {
                 if (!confirm('Xác nhận đăng ký tất cả học phần đang giữ chỗ?')) return;
+
+                if (tabSync && !tabSync.acquireActionLock(actionLockName)) {
+                    showAlert('Tab khác đang thao tác trên tài khoản này. Vui lòng chờ trong giây lát.', true);
+                    return;
+                }
+
                 btnConfirmAll.disabled = true;
                 try {
                     const response = await fetch('/api/registration/confirm-all', { method: 'POST' });
+                    if (needsLogin(response)) return;
                     const result = await response.json();
                     if (response.ok) {
                         showAlert(result.message || 'Đã đăng ký tất cả học phần đang giữ chỗ.');
+                        notifyOtherTabs();
                     } else {
                         showAlert(result.error || 'Không thể xác nhận các học phần đang giữ.', true);
                     }
@@ -632,6 +691,8 @@ document.addEventListener('DOMContentLoaded', async () => {
                 } catch {
                     showAlert('Lỗi kết nối tới server.', true);
                     await loadRegistrationData();
+                } finally {
+                    if (tabSync) tabSync.releaseActionLock(actionLockName);
                 }
             });
         }
@@ -641,21 +702,33 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const button = event.target.closest('.btn-register-class');
                 if (!button) return;
                 const maLop = button.getAttribute('data-malop');
+
+                if (tabSync && !tabSync.acquireActionLock(actionLockName)) {
+                    showAlert('Tab khác đang thao tác trên tài khoản này. Vui lòng chờ trong giây lát.', true);
+                    return;
+                }
+
+                button.disabled = true;
                 try {
                     const response = await fetch('/api/registration/register', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ ma_lop: maLop })
                     });
+                    if (needsLogin(response)) return;
                     const result = await response.json();
                     if (response.ok) {
                         showAlert(result.message || 'Đăng ký thành công!');
-                        loadRegistrationData();
+                        notifyOtherTabs(maLop);
+                        await loadRegistrationData();
                     } else {
                         showAlert(result.error || 'Lỗi khi đăng ký.', true);
                     }
                 } catch {
                     showAlert('Lỗi kết nối tới server.', true);
+                } finally {
+                    button.disabled = false;
+                    if (tabSync) tabSync.releaseActionLock(actionLockName);
                 }
             });
         }
@@ -684,7 +757,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (btnLogout) {
         btnLogout.addEventListener('click', async () => {
             try { await fetch('/api/logout', { method: 'POST' }); }
-            finally { window.location.href = '/login.html'; }
+            finally {
+                // Session dùng chung: tab khác cũng phải về trang đăng nhập.
+                if (tabSync) tabSync.broadcast('session-ended');
+                window.location.href = '/login.html';
+            }
         });
     }
 });

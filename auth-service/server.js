@@ -23,6 +23,7 @@ const session = require('express-session');
 const { pools } = require('./config/db');
 const { initRedis, closeRedis, redisInfo, getRedis, withTimeout } = require('../shared/redis');
 const { rateLimit, createAdmission } = require('./lib/guards');
+const { acquireLock } = require('../shared/lock');
 
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
@@ -133,6 +134,49 @@ const writeRateLimit = rateLimit({
     windowSec: REGISTER_RATE_WINDOW_SEC,
 });
 const admission = createAdmission({ maxConcurrent: REGISTER_MAX_INFLIGHT });
+
+// Khóa theo tài khoản ở Gateway, bao trọn chuỗi đọc-kiểm tra-ghi.
+// Cần thiết vì một tài khoản có thể mở 2 tab (hoặc 2 trình duyệt) và bấm
+// đăng ký 2 lớp khác node cùng lúc. Khóa ở từng Node là không đủ: hai Node
+// khác DB nên không loại trừ nhau, dẫn tới cả hai đều thấy "không trùng lịch".
+// TTL đủ dài cho một request chậm; khóa được nhả ngay khi response kết thúc.
+const GATEWAY_LOCK_TTL_MS = Math.max(5000, Number(process.env.GATEWAY_LOCK_TTL_MS || 30000));
+const GATEWAY_LOCK_WAIT_MS = Math.max(0, Number(process.env.GATEWAY_LOCK_WAIT_MS || 3000));
+
+function studentWriteLock(req, res, next) {
+    const maSv = req.session?.user?.ma_sv;
+    if (!maSv) return next();
+
+    acquireLock(`lock:gateway:student:${maSv}`, {
+        ttlMs: GATEWAY_LOCK_TTL_MS,
+        waitMs: GATEWAY_LOCK_WAIT_MS,
+    }).then(handle => {
+        if (!handle) {
+            res.set('Retry-After', '1');
+            return res.status(429).json({
+                error: 'Tài khoản đang thao tác ở tab khác. Vui lòng chờ trong giây lát.',
+                code: 'ACCOUNT_BUSY',
+            });
+        }
+
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            handle.release();
+        };
+
+        // Client có thể đã ngắt kết nối trong lúc chờ khóa.
+        if (res.writableEnded || res.destroyed) {
+            release();
+            return;
+        }
+
+        res.once('finish', release);
+        res.once('close', release);
+        return next();
+    }).catch(next);
+}
 
 // ==================== ĐỊNH TUYẾN LỚP NHANH ====================
 // Trước đây mỗi lần đăng ký/hủy, Gateway tải TOÀN BỘ lớp của cả 3 node rồi
@@ -413,7 +457,7 @@ app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
 });
 
 // ==================== 5. ROUTER: ĐĂNG KÝ ====================
-app.post('/api/registration/register', requireAuth, registerRateLimit, admission, async (req, res) => {
+app.post('/api/registration/register', requireAuth, registerRateLimit, admission, studentWriteLock, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 
@@ -506,7 +550,7 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
 });
 
 // ==================== 6. ROUTER: XÁC NHẬN TẤT CẢ SLOT ĐANG GIỮ ====================
-app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, async (req, res) => {
+app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, studentWriteLock, async (req, res) => {
     const maSv = req.session.user.ma_sv;
     const confirmed = [];
 
@@ -584,7 +628,7 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
 });
 
 // ==================== 7. ROUTER: HỦY ====================
-app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, async (req, res) => {
+app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, studentWriteLock, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 

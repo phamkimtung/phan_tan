@@ -178,5 +178,6 @@ Chi tiết và cách kiểm chứng: xem [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHO
 npm run migrate:reg        # thêm cột/trigger (idempotent)
 npm run audit:concurrency  # kiểm tra cấu trúc DB
 npm run verify:locks       # kiểm chứng lost update bằng transaction thật
+npm run verify:tab-lock    # kiểm chứng khóa khi 1 tài khoản mở 2 tab
 npm run test:reg           # unit test retry deadlock
 ```

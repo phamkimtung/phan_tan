@@ -27,6 +27,7 @@
     "test:reg": "node --test registration-service/tests",
     "verify:slot": "node scripts/verify-slot-lock.js",
     "verify:locks": "node scripts/verify-lock-safety.js",
+    "verify:tab-lock": "node scripts/verify-tab-lock.js",
     "audit:slots": "node scripts/audit-slots.js",
     "audit:concurrency": "node scripts/audit-concurrency-safety.js",
     "fix:slots": "node scripts/fix-slots.js",

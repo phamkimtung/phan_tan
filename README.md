@@ -286,6 +286,7 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 | `npm run audit:concurrency` | Audit cột `version`, trigger và tính nhất quán sĩ số (chỉ đọc) |
 | `npm run verify:slot` | Kiểm chứng bộ đếm slot Redis bằng request đồng thời |
 | `npm run verify:locks` | Kiểm chứng Lost Update bằng hai transaction đồng thời thật |
+| `npm run verify:tab-lock` | Kiểm chứng khóa tài khoản khi mở 2 tab |
 | `npm run test:reg` | Unit test cơ chế retry deadlock (không cần DB) |
 
 > Chi tiết thiết kế và cách kiểm chứng: xem [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md)

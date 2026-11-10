@@ -134,7 +134,11 @@ Mọi luồng ghi tuân theo cùng một thứ tự:
 | `auth-service/server.js` | Upsert Shared DB có điều kiện, chống ghi đè trạng thái |
 | `scripts/audit-concurrency-safety.js` | Kiểm tra migration/trigger/sĩ số (chỉ đọc) |
 | `scripts/verify-lock-safety.js` | Kiểm chứng thật lost update bằng transaction đồng thời |
+| `scripts/verify-tab-lock.js` | Kiểm chứng khóa theo tài khoản khi mở 2 tab |
 | `registration-service/tests/concurrency.test.js` | Unit test retry deadlock (offline) |
+| `shared/lock.js` | Khóa phân tán dùng chung, có chờ ngắn thay vì báo lỗi ngay |
+| `frontend/js/tabSync.js` | Đồng bộ dữ liệu và khóa thao tác giữa các tab |
+| `frontend/js/dashboard.js` | Báo tab khác làm mới, chặn 2 tab thao tác cùng lúc |
 
 ## 4. Cách bật và kiểm chứng
 
@@ -183,3 +187,90 @@ npm start
   đảm bảo lần thử lại không tạo bản ghi thứ hai.
 - Deadlock vẫn có thể xảy ra ở tầng PostgreSQL (ví dụ khi một câu lệnh tự khóa nhiều
   bảng). Khi đó retry + timeout là lưới an toàn, còn thứ tự khóa cố định là biện pháp chính.
+
+## 7. Một tài khoản đăng nhập 2 tab
+
+### 7.1. Vấn đề
+
+Hai tab của cùng trình duyệt dùng chung cookie session, nhưng mỗi tab giữ một bản
+dữ liệu riêng. Nếu cả hai tab cùng thao tác:
+
+- Tab B vẫn hiển thị sĩ số/trạng thái cũ sau khi tab A đăng ký.
+- Hai tab có thể đăng ký **hai lớp khác node** cùng lúc. Khóa theo từng Node không
+  loại trừ được nhau vì mỗi Node là một DB riêng, nên cả hai đều thấy "không trùng
+  lịch" và cùng ghi → tạo trùng lịch.
+- Người dùng nhận lỗi khó hiểu (`BUSY`, `ALREADY_HELD`) hoặc thao tác bị treo.
+
+### 7.2. Cách xử lý
+
+**a) Khóa theo tài khoản ở Gateway (quan trọng nhất)**
+
+Middleware `studentWriteLock` trong `auth-service/server.js` giữ khóa
+`lock:gateway:student:{maSv}` cho toàn bộ chuỗi **đọc my-classes → kiểm tra →
+ghi ở Node → đồng bộ Shared DB** của các endpoint ghi:
+
+- `POST /api/registration/register`
+- `POST /api/registration/confirm-all`
+- `POST /api/registration/cancel`
+
+Khóa này khác khóa ở Node (`lock:student:{maSv}`), nên không tự chặn lẫn nhau.
+Tab thứ hai sẽ **chờ tối đa `GATEWAY_LOCK_WAIT_MS`** (mặc định 3 giây) rồi mới
+chạy, nhờ đó nó đọc được dữ liệu tab thứ nhất vừa ghi và phát hiện trùng lịch/môn.
+Hết thời gian chờ mới trả `429 ACCOUNT_BUSY` với thông báo rõ ràng.
+
+**b) Chờ ngắn thay vì báo lỗi ngay**
+
+`shared/lock.js` hỗ trợ `waitMs`: thay vì `SET NX` thất bại là trả lỗi, request
+sẽ thử lại mỗi ~40ms trong giới hạn cho phép. Nhờ vậy hai tab bấm gần nhau vẫn
+được tuần tự hóa thay vì một tab bị từ chối.
+
+**c) Đồng bộ giao diện giữa các tab**
+
+`frontend/js/tabSync.js` dùng `BroadcastChannel` (có fallback `localStorage`):
+
+- Tab vừa đăng ký/hủy/xác nhận phát sự kiện `registration-changed`.
+- Tab còn lại hiện thông báo và tự gọi lại `loadRegistrationData()`.
+- Mỗi tab có `tabId` riêng trong `sessionStorage`.
+- Khóa thao tác `localStorage` ngăn hai tab cùng gửi request tại một thời điểm.
+- Khi quay lại tab (`visibilitychange`/`focus`), dữ liệu được làm mới.
+- Tab khác đăng xuất → phát `session-ended` → các tab còn lại về trang đăng nhập.
+
+**d) Xử lý session hết hạn**
+
+Mọi thao tác ghi kiểm tra HTTP `401`: nếu session đã bị hủy (ví dụ tab khác đăng
+xuất), trình duyệt chuyển về `/login.html` thay vì chỉ hiện "Lỗi kết nối".
+
+### 7.3. Kiểm chứng
+
+```powershell
+npm run verify:tab-lock
+# kỳ vọng:
+# 1) Tab 2 lấy khóa khi tab 1 đang giữ: bị chặn (OK)
+# 2) Tab 2 chờ rồi lấy được sau khi tab 1 nhả: OK
+npm run test:reg
+```
+
+Kiểm thử thủ công:
+
+1. Đăng nhập, mở tab A và tab B ở `/registration.html`.
+2. Tab A đăng ký một lớp → tab B tự hiện thông báo và làm mới danh sách.
+3. Bấm đăng ký ở cả hai tab gần như đồng thời → chỉ một thao tác chạy, tab kia
+   chờ rồi xử lý tiếp; không tạo đăng ký trùng.
+
+### 7.4. Tinh chỉnh
+
+| Biến | Ý nghĩa | Gợi ý |
+|---|---|---|
+| `GATEWAY_LOCK_TTL_MS` | TTL khóa tài khoản ở Gateway | 30000 ms |
+| `GATEWAY_LOCK_WAIT_MS` | Chờ tối đa khi tab khác đang ghi | 3000 ms |
+| `STUDENT_LOCK_WAIT_MS` | Chờ khóa ở tầng Node | 750 ms |
+| `LOCK_RETRY_MS` | Chu kỳ thử lại khóa | 40 ms |
+
+### 7.5. Lưu ý
+
+- `BroadcastChannel` chỉ hoạt động trong cùng trình duyệt. Hai trình duyệt khác
+  nhau vẫn được bảo vệ bởi khóa Gateway; giao diện sẽ làm mới khi người dùng
+  quay lại tab.
+- Khóa Gateway fail-open khi Redis chết: dữ liệu vẫn đúng nhờ unique index +
+  transaction DB, nhưng trường hợp 2 tab đăng ký 2 node cùng lúc có thể lọt qua
+  (đánh đổi giống các lớp bảo vệ Redis khác).
