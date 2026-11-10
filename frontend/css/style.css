@@ -802,6 +802,67 @@ tr:hover {
     display: none !important;
 }
 
+.registration-page .class-search {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 18px 0;
+}
+
+.registration-page .class-search-field {
+    position: relative;
+    flex: 1 1 320px;
+    max-width: 520px;
+}
+
+.registration-page .class-search-field input {
+    width: 100%;
+    padding: 9px 34px 9px 34px;
+    border-radius: 8px;
+    font-size: 13px;
+}
+
+.registration-page .class-search-icon {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #94a3b8;
+    font-size: 15px;
+    line-height: 1;
+    pointer-events: none;
+}
+
+.registration-page .class-search-clear {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: #64748b;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.registration-page .class-search-clear:hover {
+    background: #eef2f7;
+    color: #1e293b;
+}
+
+.registration-page .class-search-summary {
+    color: #818a98;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
 .dashboard-page .department-tabs {
     display: flex;
     gap: 8px;

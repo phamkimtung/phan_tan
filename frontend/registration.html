@@ -94,6 +94,18 @@
                             </div>
                             <button id="btnRefreshClasses" class="btn btn-secondary">↻ <span>Tải lại</span></button>
                         </div>
+                        <div class="class-search" role="search">
+                            <div class="class-search-field">
+                                <span class="class-search-icon" aria-hidden="true">⌕</span>
+                                <input id="classSearchInput" type="search"
+                                    placeholder="Tìm theo tên học phần hoặc mã lớp..."
+                                    autocomplete="off"
+                                    aria-label="Tìm học phần theo tên hoặc mã lớp học phần">
+                                <button id="btnClearClassSearch" class="class-search-clear" type="button"
+                                    aria-label="Xóa nội dung tìm kiếm" hidden>✕</button>
+                            </div>
+                            <span id="classSearchSummary" class="class-search-summary" aria-live="polite"></span>
+                        </div>
                         <div id="departmentTabs" class="department-tabs" role="tablist" aria-label="Lọc học phần theo khoa">
                             <button class="department-tab active" type="button" role="tab" aria-selected="true" data-department="ALL">Tất cả</button>
                         </div>

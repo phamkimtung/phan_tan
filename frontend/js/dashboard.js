@@ -379,8 +379,12 @@ document.addEventListener('DOMContentLoaded', async () => {
         const btnConfirmAll = document.getElementById('btnConfirmAll');
         const btnRefresh = document.getElementById('btnRefreshClasses');
         const departmentTabs = document.getElementById('departmentTabs');
+        const classSearchInput = document.getElementById('classSearchInput');
+        const classSearchClear = document.getElementById('btnClearClassSearch');
+        const classSearchSummary = document.getElementById('classSearchSummary');
         let availableClasses = [];
         let activeDepartment = 'ALL';
+        let classSearchQuery = '';
         let registeredClassSet = new Set();
         let lastDegradedNodes = '';
         let holdRefreshTimer = null;
@@ -531,6 +535,33 @@ document.addEventListener('DOMContentLoaded', async () => {
             });
         }
 
+        function normalizeSearch(value) {
+            return String(value ?? '')
+                .normalize('NFD')
+                .replace(/[\u0300-\u036f]/g, '')
+                .replace(/đ/g, 'd')
+                .replace(/Đ/g, 'D')
+                .toLowerCase()
+                .trim();
+        }
+
+        function searchTokens() {
+            const normalized = normalizeSearch(classSearchQuery);
+            return normalized ? normalized.split(/\s+/).filter(Boolean) : [];
+        }
+
+        // Tìm theo tên môn, mã môn hoặc mã lớp. Bỏ dấu tiếng Việt để gõ
+        // "lap trinh" vẫn khớp "Lập trình".
+        function matchesClassSearch(c, tokens) {
+            if (tokens.length === 0) return true;
+            const haystack = normalizeSearch([
+                f.maLop(c),
+                f.maMon(c),
+                f.tenMon(c),
+            ].filter(Boolean).join(' '));
+            return tokens.every(token => haystack.includes(token));
+        }
+
         function renderDepartmentTabs() {
             if (!departmentTabs) return;
             const departments = [...new Set(availableClasses.map(c => f.maKhoa(c)).filter(k => k !== '—'))]
@@ -539,18 +570,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                 activeDepartment = 'ALL';
             }
 
-            const tabs = [{ code: 'ALL', name: 'Tất cả', count: availableClasses.length }]
+            const tokens = searchTokens();
+            const countFor = code => availableClasses.filter(c =>
+                (code === 'ALL' || f.maKhoa(c) === code) && matchesClassSearch(c, tokens)
+            ).length;
+
+            const tabs = [{ code: 'ALL', name: 'Tất cả' }]
                 .concat(departments.map(code => ({
                     code,
                     name: departmentNames[code] || code,
-                    count: availableClasses.filter(c => f.maKhoa(c) === code).length,
                 })));
 
             departmentTabs.innerHTML = tabs.map(tab => `
                 <button class="department-tab ${activeDepartment === tab.code ? 'active' : ''}"
                     type="button" role="tab" aria-selected="${activeDepartment === tab.code}"
                     data-department="${tab.code}">
-                    ${tab.name} <span>(${tab.count})</span>
+                    ${tab.name} <span>(${countFor(tab.code)})</span>
                 </button>
             `).join('');
         }
@@ -606,12 +641,24 @@ document.addEventListener('DOMContentLoaded', async () => {
 
         function renderOpenClasses(registeredSet) {
             if (!openClassesTbody) return;
-            const classes = activeDepartment === 'ALL'
-                ? availableClasses
-                : availableClasses.filter(c => f.maKhoa(c) === activeDepartment);
+            const tokens = searchTokens();
+            const classes = availableClasses.filter(c =>
+                (activeDepartment === 'ALL' || f.maKhoa(c) === activeDepartment)
+                && matchesClassSearch(c, tokens)
+            );
+
+            if (classSearchSummary) {
+                classSearchSummary.textContent = tokens.length > 0
+                    ? `${classes.length} lớp phù hợp`
+                    : '';
+            }
+
             if (classes.length === 0) {
+                const message = tokens.length > 0
+                    ? `Không tìm thấy lớp phù hợp với “${classSearchQuery.trim()}”.`
+                    : 'Khoa này hiện không có lớp học phần đang mở.';
                 openClassesTbody.innerHTML =
-                    `<tr><td colspan="9" class="empty-cell">Khoa này hiện không có lớp học phần đang mở.</td></tr>`;
+                    `<tr><td colspan="9" class="empty-cell">${escapeText(message)}</td></tr>`;
                 return;
             }
 
@@ -875,6 +922,34 @@ document.addEventListener('DOMContentLoaded', async () => {
             btnRefresh.addEventListener('click', () => {
                 loadRegistrationData();
                 showAlert('Đã làm mới dữ liệu lớp học phần.');
+            });
+        }
+
+        const applyClassSearch = () => {
+            classSearchQuery = classSearchInput ? classSearchInput.value : '';
+            if (classSearchClear) {
+                classSearchClear.hidden = classSearchQuery.trim() === '';
+            }
+            renderDepartmentTabs();
+            renderOpenClasses(registeredClassSet);
+        };
+
+        if (classSearchInput) {
+            classSearchInput.addEventListener('input', applyClassSearch);
+            classSearchInput.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && classSearchInput.value) {
+                    classSearchInput.value = '';
+                    applyClassSearch();
+                }
+            });
+        }
+
+        if (classSearchClear) {
+            classSearchClear.addEventListener('click', () => {
+                if (!classSearchInput) return;
+                classSearchInput.value = '';
+                classSearchInput.focus();
+                applyClassSearch();
             });
         }
 
