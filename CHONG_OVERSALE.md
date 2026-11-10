@@ -1,78 +1,186 @@
 # Chống bán quá slot (overselling) và nghẽn NeonDB khi traffic cao
 
-Tài liệu này giải thích vấn đề và các thay đổi đã áp dụng cho luồng đăng ký học phần.
+Tài liệu này mô tả **hiện tượng, nguyên nhân và các lớp bảo vệ thật đang có trong
+code** cho luồng giữ chỗ / xác nhận / hủy học phần. PostgreSQL là nguồn sự thật
+cuối cùng; Redis chỉ là lớp giảm tải và cấp "vé vào cửa".
 
 ## 1. Hiện tượng
 
 - Nhiều sinh viên cùng bấm đăng ký **slot cuối cùng** → có nguy cơ bán quá sĩ số.
-- Vào giờ mở đăng ký, hàng nghìn request dồn vào NeonDB cùng lúc → truy vấn chậm, timeout, pool kết nối cạn, một số request treo.
+- Vào giờ mở đăng ký, hàng nghìn request dồn vào NeonDB cùng lúc → truy vấn chậm,
+  timeout, pool kết nối cạn, một số request treo.
+- Một sinh viên bấm/gửi lại nhiều lần tạo hai đăng ký song song cho cùng lớp.
 
 ## 2. Nguyên nhân
 
-1. **Kiểm tra rồi mới ghi (TOCTOU)**: chương trình đọc sĩ số, kiểm tra còn chỗ, sau đó mới ghi. Hai request đọc cùng lúc đều thấy "còn chỗ".
-2. **Fan-out quá lớn mỗi lần đăng ký**: Gateway cũ tải **toàn bộ lớp của cả 3 node** rồi mới tìm 1 lớp. Mỗi request đăng ký sinh ra 6 truy vấn danh sách nặng (có `json_agg`) + gọi Evaluate Service + gọi node đích.
-3. **Tranh chấp row lock**: hàng nghìn transaction cùng `UPDATE` một dòng `lop_hoc_phan`, tạo hàng đợi dài trên Neon.
-4. **Connection storm**: mỗi process mở pool không giới hạn, cộng thêm timeout mặc định rất lớn.
-5. **Double-submit**: cùng một sinh viên bấm/gửi lại nhiều lần tạo hai đăng ký song song (kiểm tra trùng cũng là đọc-rồi-ghi).
+1. **Kiểm tra rồi mới ghi (TOCTOU)**: đọc sĩ số, kiểm tra còn chỗ, sau đó mới ghi.
+   Hai request đọc cùng lúc đều thấy "còn chỗ".
+2. **Fan-out quá lớn mỗi lần đăng ký**: Gateway cũ tải **toàn bộ lớp của cả 3 node**
+   rồi mới tìm 1 lớp. Mỗi request đăng ký sinh ra nhiều truy vấn danh sách nặng
+   (`json_agg` lịch học) + gọi Evaluate + gọi node đích.
+3. **Tranh chấp row lock**: hàng nghìn transaction cùng `UPDATE` một dòng
+   `lop_hoc_phan`, tạo hàng đợi dài trên Neon.
+4. **Connection storm**: mỗi process mở pool quá lớn, cộng thêm timeout mặc định
+   rất dài.
+5. **Double-submit**: kiểm tra trùng lớp/môn cũng là đọc-rồi-ghi, nên hai request
+   đồng thời có thể cùng lọt qua.
 
 ## 3. Giải pháp nhiều lớp
 
 ### Lớp 1 — Redis: bộ đếm slot nguyên tử
 
-Mỗi lớp có một bộ đếm trên Redis:
+Mỗi lớp có hai key:
 
-- `slot:avail:{ma_lop}` — số slot còn lại.
-- `slot:holders:{ma_lop}` — tập sinh viên đang giữ slot.
+| Key | Ý nghĩa |
+|---|---|
+| `slot:avail:{ma_lop}` | Số slot còn lại |
+| `slot:holders:{ma_lop}` | Tập sinh viên đang giữ slot |
 
-Script Lua `RESERVE` kiểm tra và trừ bộ đếm trong **một thao tác nguyên tử**:
+`registration-service/lib/slotCounter.js` dùng hai Lua script:
 
-- 50 sinh viên tranh 3 slot → đúng 3 người nhận `reserved`, 47 người nhận `full`.
-- Người đã giữ slot nhận `already`, không bị trừ hai lần.
-- Chỉ người nhận `reserved` mới đi tiếp vào transaction Neon; người nhận `full` bị từ chối trong ~1ms.
+- **`RESERVE_LUA`**: thêm `maSv` vào `slot:holders`, kiểm tra `slot:avail` rồi
+  `DECR` trong **một thao tác nguyên tử**. Kết quả:
+  - `reserved` — đã giữ được 1 slot;
+  - `already` — sinh viên đã giữ slot này, không trừ thêm;
+  - `full` — bộ đếm bằng 0;
+  - `unknown` — chưa có bộ đếm và không có giá trị khởi tạo, hoặc Redis lỗi.
+- **`RELEASE_LUA`**: chỉ `INCR` khi `SREM` thực sự xóa được sinh viên khỏi
+  `slot:holders`, nhờ vậy **hoàn slot đúng một lần**, gọi lặp không cộng đôi.
 
-Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi sinh viên hủy, slot được cộng lại đúng một lần.
+TTL mặc định của bộ đếm là `SLOT_COUNTER_TTL_SEC=21600` (6 giờ). Khi bộ đếm chưa
+tồn tại, lần giữ đầu tiên sẽ khởi tạo từ `si_so_con_lai` đọc trong transaction DB.
 
-### Lớp 2 — Gateway: chặn sớm, giới hạn tần suất, load shedding
+### Lớp 2 — Node: giữ vé Redis + transaction có điều kiện
 
-- Trước khi gọi Evaluate Service / node, Gateway đọc `slot:avail:{ma_lop}`. Nếu bằng 0 → trả `409 CLASS_FULL` ngay.
-- Rate limit theo sinh viên (mặc định 5 lần/10 giây cho đăng ký, 10 lần/10 giây cho hủy/xác nhận).
-- Giới hạn số request ghi xử lý đồng thời (mặc định 200). Vượt ngưỡng → `503` ngay, không để tất cả cùng chờ Neon.
-- Chỉ lấy **đúng lớp đích** qua endpoint nhẹ `GET /api/registration/classes/:ma_lop` và cache metadata ở Redis, thay vì tải toàn bộ danh sách lớp.
+Luồng `POST /api/registration/register` tại node:
 
-### Lớp 3 — Cache đọc
+1. Thử `tryReserve(ma_lop, maSv, null)` **trước khi** mở transaction.
+   - `full` → trả `409 CLASS_FULL`;
+   - `already` → trả `409 ALREADY_HELD`;
+   - Redis lỗi/`unknown` → đi tiếp, không chặn.
+2. Lấy khóa Redis theo sinh viên `lock:student:{maSv}` (chờ tối đa
+   `STUDENT_LOCK_WAIT_MS`, mặc định 750 ms).
+3. Mở transaction, đặt `lock_timeout` + `statement_timeout`, khóa advisory theo
+   `maSv`, đọc thông tin lớp.
+4. Nếu lúc đầu chưa giữ được vé, thử lại `tryReserve` với `si_so_con_lai` vừa đọc.
+5. Kiểm tra trùng lớp, trùng môn; chạy `UPDATE` có điều kiện:
 
-- Danh sách lớp và lớp của sinh viên được cache Redis TTL ngắn (mặc định 2 giây), tự động xóa khi có ghi.
-- Có cơ chế "single flight" trong mỗi process: cache miss đồng thời chỉ chạy **một** truy vấn DB.
+   ```sql
+   UPDATE lop_hoc_phan
+   SET si_so_da_dang_ky = si_so_da_dang_ky + 1,
+       si_so_con_lai    = si_so_con_lai    - 1,
+       version          = version + 1,
+       updated_at       = CURRENT_TIMESTAMP
+   WHERE ma_lop = $1
+     AND trang_thai = 'MO'
+     AND si_so_con_lai > 0
+     AND si_so_da_dang_ky < si_so_toi_da
+   RETURNING ma_lop;
+   ```
 
-### Lớp 4 — PostgreSQL là chốt chặn cuối
+   `rowCount = 0` → `409 CLASS_FULL` (hoặc lớp đã đóng).
+6. `INSERT dang_ky_hoc_phan` trạng thái `PENDING` + `INSERT outbox_event`
+   `COURSE_HELD` trong **cùng transaction**, rồi `COMMIT`.
+7. Transaction lỗi → hoàn vé Redis (nếu đã giữ) và trả lỗi phù hợp.
+   Riêng deadlock/serialization/lock timeout: **giữ nguyên vé** và retry toàn bộ
+   transaction (xem `CHONG_LOST_UPDATE_DEADLOCK.md`).
 
-- `UPDATE lop_hoc_phan ... WHERE si_so_con_lai > 0 AND si_so_da_dang_ky < si_so_toi_da` — atomic, không thể vượt sĩ số.
-- Unique index `uq_dang_ky_active_sv_lop` trên `(ma_sv, ma_lop)` cho các đăng ký `PENDING/CONFIRMED` — chặn double-submit ở tầng DB.
-- Trigger `trg_lop_slot_bounds` từ chối mọi cập nhật làm vượt sĩ số hoặc âm.
-- `lock_timeout` + `statement_timeout` cho từng transaction, tránh một request chậm giữ kết nối quá lâu.
-- Khóa transaction theo mã sinh viên (`pg_advisory_xact_lock`) để tuần tự hóa thao tác của cùng một SV.
+Khi hủy thành công, node gọi `slots.release(ma_lop, maSv)` sau khi transaction
+`CANCELLED` đã commit.
 
-### Lớp 5 — Cấu hình pool
+### Lớp 3 — Gateway: chặn sớm, rate limit, admission, định tuyến nhẹ
 
-- `PG_POOL_MAX` (mặc định 10), có `connectionTimeoutMillis`, `statement_timeout`, `query_timeout`.
-- Tổng kết nối tối đa = số process × `PG_POOL_MAX`. Ví dụ 4 service × 10 = 40.
+`auth-service/server.js`:
+
+- **Chặn sớm**: `isProbablyFull(maLop)` đọc `slot:avail:{ma_lop}` với timeout
+  300 ms. Nếu `<= 0` → trả `409 CLASS_FULL` ngay, không gọi Evaluate/node.
+- **Rate limit theo sinh viên** (`auth-service/lib/guards.js`, Redis `INCR` +
+  `EXPIRE`):
+  - đăng ký: `REGISTER_RATE_LIMIT=5` lần / `REGISTER_RATE_WINDOW_SEC=10` giây;
+  - xác nhận/hủy: `WRITE_RATE_LIMIT=10` lần / 10 giây;
+  - vượt → `429 RATE_LIMITED` + `Retry-After`.
+- **Admission control**: tối đa `REGISTER_MAX_INFLIGHT=200` request ghi đang xử
+  lý đồng thời trong process Gateway. Vượt → `503 OVERLOADED` + `Retry-After`.
+- **Khóa theo tài khoản**: `studentWriteLock` giữ `lock:gateway:student:{maSv}`
+  cho toàn bộ chuỗi đọc–kiểm tra–ghi (xem `CHONG_LOST_UPDATE_DEADLOCK.md`).
+- **Định tuyến nhẹ**: `resolveTargetClass` chỉ gọi
+  `GET /api/registration/classes/:ma_lop` trên các node và cache metadata ở
+  `catalog:class:{maLop}` (`CLASS_META_TTL_SEC=30`). Không tải toàn bộ danh sách
+  lớp để tìm một lớp.
+
+### Lớp 4 — Cache đọc
+
+`registration-service/lib/classCache.js`:
+
+| Key | Nội dung |
+|---|---|
+| `cache:classes:{NODE}` | Danh sách lớp đang mở của node |
+| `cache:class:{NODE}:{ma_lop}` | Một lớp |
+| `cache:my:{NODE}:{maSv}` | Lớp `PENDING/CONFIRMED` của sinh viên |
+
+- TTL mặc định `READ_CACHE_TTL_SEC=2` giây để sĩ số hiển thị không quá cũ.
+- Có **single-flight** trong từng process: cache miss đồng thời chỉ chạy **một**
+  truy vấn DB, các request trùng key chờ chung kết quả.
+- Sau mỗi thao tác ghi thành công, node xóa các key liên quan
+  (`invalidateAfterWrite`).
+- Redis lỗi → đọc thẳng DB.
+
+### Lớp 5 — PostgreSQL là chốt chặn cuối
+
+- **`UPDATE` có điều kiện** như trên: atomic, không thể vượt sĩ số kể cả khi bộ
+  đếm Redis sai.
+- **Unique index bộ phận** `uq_dang_ky_active_sv_lop` trên `(ma_sv, ma_lop)` với
+  `WHERE trang_thai IN ('PENDING','CONFIRMED')` — chặn double-submit ở tầng DB.
+- **Check constraint** `chk_no_oversell`:
+  `si_so_da_dang_ky <= si_so_toi_da`.
+- **Trigger `trg_lop_slot_bounds`** (migration 002) từ chối mọi `UPDATE` làm
+  `si_so_da_dang_ky > si_so_toi_da`, hoặc sĩ số âm (`23514`).
+- **Trigger `trg_lop_a_derive_slots`** (migration 003) luôn tính lại
+  `si_so_con_lai = si_so_toi_da - si_so_da_dang_ky` trước khi kiểm tra biên.
+- **Timeout transaction**: `DB_LOCK_TIMEOUT_MS=3000`,
+  `DB_STATEMENT_TIMEOUT_MS=8000`; pool có `connectionTimeoutMillis`,
+  `statement_timeout`, `query_timeout` riêng.
+- **Khóa advisory theo `maSv`**: `pg_advisory_xact_lock(hashtextextended($1, 0))`
+  (bật/tắt bằng `DB_ADVISORY_LOCK`).
+
+### Lớp 6 — Cấu hình pool
+
+Mỗi process tạo pool riêng, mỗi pool có `max = PG_POOL_MAX` (mặc định 10).
+Số **Pool instance** trong repo:
+
+| Process | Số pool | Ghi chú |
+|---|---:|---|
+| Gateway (`auth-service`) | 4 | Shared + CNTT + KT + CK |
+| Evaluate (`evaluate-service`) | 4 | Shared + CNTT + KT + CK |
+| Mỗi Node (`registration-service`) | 5 | 1 pool chính cho node hiện tại + 4 pool trong map `pools` tương thích |
+| Sync (`sync-service`) | 1 | Shared DB |
+| **Tổng** | **24** | 4 + 4 + 3 × 5 + 1 |
+
+Trần lý thuyết = `24 × PG_POOL_MAX` = **240 kết nối** khi `PG_POOL_MAX=10`.
+Đây chỉ là **trần**, không phải số kết nối thường trực: pool mở kết nối lazily,
+health probe chỉ dùng 1 kết nối mỗi pool, và admission control giới hạn số request
+ghi đồng thời. Vì vậy **không dùng công thức "4 service × 10 = 40"**.
+
+> Khi tinh chỉnh, hãy tính theo **số pool instance thực tế của từng process** và
+> giới hạn kết nối của gói Neon, không chỉ theo số service.
 
 ## 4. Các tệp thay đổi
 
 | Tệp | Vai trò |
 |---|---|
-| `shared/redis.js` | Client Redis dùng chung, timeout, fail-open |
-| `registration-service/lib/slotCounter.js` | Lua script giữ/hoàn slot nguyên tử |
-| `registration-service/lib/concurrency.js` | Khóa theo SV, timeout transaction, nhận diện lỗi nghẽn |
-| `registration-service/lib/classCache.js` | Cache đọc + single flight |
-| `registration-service/services/slotReconciler.js` | Đối soát bộ đếm Redis với DB định kỳ |
-| `registration-service/controllers/registrationController.js` | Luồng đăng ký/hủy/xác nhận đã tích hợp Redis + DB hardening |
-| `registration-service/routes/registrationRoutes.js` | Thêm `GET /classes/:ma_lop` |
-| `registration-service/migrations/002_concurrency_safety.sql` | Unique index + trigger chống oversell |
+| `shared/redis.js` | Client Redis dùng chung, timeout từng lệnh, fail-open |
+| `registration-service/lib/slotCounter.js` | Lua giữ/hoàn slot nguyên tử |
+| `registration-service/lib/concurrency.js` | Khóa theo SV, timeout transaction, retry deadlock |
+| `registration-service/lib/classCache.js` | Cache đọc + single-flight |
+| `registration-service/services/slotReconciler.js` | Đối soát `slot:avail` với `si_so_con_lai` |
+| `registration-service/controllers/registrationController.js` | Luồng đăng ký/hủy/xác nhận |
+| `registration-service/routes/registrationRoutes.js` | Thêm `GET /classes/:ma_lop`, bọc `asyncHandler` |
+| `registration-service/migrations/002_concurrency_safety.sql` | Unique index, check constraint, trigger biên sĩ số |
+| `registration-service/migrations/003_lost_update_deadlock.sql` | `version`, trigger suy ra sĩ số |
 | `registration-service/migrate.js` | Chạy migration cho Node DB |
 | `auth-service/lib/guards.js` | Rate limit + admission control |
 | `auth-service/server.js` | Chặn sớm lớp đầy, định tuyến lớp nhanh, health Redis |
-| `.env.example` | Bổ sung biến Redis/timeout/pool |
+| `.env.example` | Biến Redis/timeout/pool |
 | `scripts/verify-slot-lock.js` | Kiểm chứng bộ đếm slot bằng request đồng thời (chỉ Redis) |
 | `scripts/audit-slots.js` | Audit dữ liệu đăng ký trên 3 Node DB (chỉ đọc) |
 | `scripts/fix-slots.js` | Sửa dữ liệu trùng/lệch sĩ số (mặc định dry-run) |
@@ -86,7 +194,7 @@ Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi s
    REDIS_ENABLED=true
    ```
 
-2. Cài dependency (root đã cài, chạy lại nếu cần):
+2. Cài dependency (nếu chưa):
 
    ```powershell
    npm install
@@ -94,7 +202,7 @@ Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi s
    npm install --prefix registration-service
    ```
 
-3. Áp dụng migration chống oversell cho cả 3 Node DB:
+3. Áp dụng migration cho cả 3 Node DB:
 
    ```powershell
    npm run migrate:reg
@@ -109,7 +217,7 @@ Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi s
    npm run migrate:reg       # chạy lại migration
    ```
 
-4. Khởi động như cũ:
+4. Khởi động:
 
    ```powershell
    npm start
@@ -117,8 +225,9 @@ Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi s
 
 5. Kiểm tra:
 
-   - `GET http://localhost:3001/health` → trường `redis.ready = true`.
-   - `GET http://localhost:3000/api/health` → trường `redis.ready = true`.
+   - `GET http://localhost:3001/health` → `redis.ready = true`.
+   - `GET http://localhost:3000/api/health` → `redis.ready = true`, có
+     `breakers` và `nodes`.
 
 ## 6. Kiểm chứng nhanh
 
@@ -126,7 +235,13 @@ Nếu transaction DB thất bại, hệ thống **hoàn vé** (`RELEASE`). Khi s
 npm run verify:slot
 ```
 
-Script chạy 50 request đồng thời vào bộ đếm 3 slot (chỉ dùng Redis, không ghi DB) và in ra đúng 3 người thắng.
+Script chạy **50 request đồng thời** vào bộ đếm **3 slot** (chỉ Redis, không ghi
+DB) và kiểm tra:
+
+- đúng 3 người giữ được chỗ;
+- 47 người nhận `full`;
+- `slot:avail` còn 0;
+- hoàn 1 slot → còn lại đúng 1.
 
 Kiểm tra dữ liệu thật:
 
@@ -134,18 +249,23 @@ Kiểm tra dữ liệu thật:
 npm run audit:slots
 ```
 
-Lệnh này chỉ đọc và báo cáo: đăng ký trùng, lớp bị oversell thật sự, và các lớp có cột sĩ số lệch so với số đăng ký thực tế.
+Lệnh này chỉ đọc và báo cáo: đăng ký trùng, lớp bị oversell thật sự, và các lớp
+có cột sĩ số lệch so với số đăng ký thực tế.
 
 ## 7. Hành vi khi Redis gặp sự cố
 
 Thiết kế **fail-open**:
 
-- Redis chết → bỏ qua bộ đếm, request đi thẳng vào transaction DB.
-- `UPDATE` có điều kiện + unique index + trigger vẫn đảm bảo **không oversell**.
-- Cache tự động bỏ qua, đọc thẳng DB.
-- Rate limit/admission cũng bỏ qua (chấp nhận tải cao hơn) thay vì chặn người dùng.
+- Redis chết → `getRedis()` trả `null`; bộ đếm và cache bị bỏ qua, request đi
+  thẳng vào transaction DB.
+- `UPDATE` có điều kiện + unique index + trigger vẫn bảo đảm **không oversell**.
+- Rate limit/admission cũng bỏ qua (chấp nhận tải cao hơn) thay vì chặn oan.
+- Khóa 2 tab ở Gateway không còn hiệu lực; DB vẫn chặn trùng lớp/oversell, nhưng
+  trường hợp hai tab đăng ký hai node khác nhau có thể lọt qua kiểm tra trùng
+  lịch (đánh đổi đã biết).
 
-Đánh đổi: khi Redis chết, tải lên Neon tăng lại như trước, nhưng tính đúng đắn dữ liệu không bị ảnh hưởng.
+Đánh đổi: khi Redis chết, tải lên Neon tăng, nhưng **tính đúng đắn dữ liệu không
+bị ảnh hưởng**.
 
 ## 8. Tinh chỉnh
 
@@ -153,31 +273,36 @@ Thiết kế **fail-open**:
 |---|---|
 | `REGISTER_MAX_INFLIGHT` | Tăng nếu Neon còn dư sức; giảm nếu thấy timeout |
 | `REGISTER_RATE_LIMIT` | Giảm khi mở đăng ký để chống spam |
-| `PG_POOL_MAX` | Giữ nhỏ (5–10/process) với Neon |
-| `SLOT_RECONCILE_INTERVAL_MS` | Giảm nếu cần bộ đếm chính xác hơn sau hủy |
+| `PG_POOL_MAX` | Giữ nhỏ (5–10/pool) với Neon; nhớ nhân với **24 pool** |
+| `SLOT_RECONCILE_INTERVAL_MS` | Giảm nếu cần bộ đếm bám DB nhanh hơn |
 | `READ_CACHE_TTL_SEC` | Tăng nếu chấp nhận sĩ số hiển thị cũ hơn |
+| `SLOT_COUNTER_TTL_SEC` | Đủ dài hơn thời gian mở đăng ký |
 
 ## 9. Lưu ý
 
 - Bộ đếm Redis chỉ là "vé vào cửa"; **DB luôn là nguồn sự thật**.
-- Job đối soát chạy mỗi 60 giây, tự sửa lệch do Redis restart hoặc request lỗi giữa chừng.
-- Không chạy migration trên dữ liệu thật khi chưa sao lưu. File SQL có sẵn câu kiểm tra dữ liệu trùng ở đầu tệp.
+- `slotReconciler` chạy lúc khởi động và mỗi `SLOT_RECONCILE_INTERVAL_MS`
+  (mặc định 60 giây), ghi lại `slot:avail` cho **các lớp đang mở** từ
+  `si_so_con_lai`. Lớp đã đóng không được làm mới; key cũ tự hết hạn theo TTL.
+- Job đối soát tự sửa lệch do Redis restart hoặc request lỗi giữa chừng.
+- Không chạy migration trên dữ liệu thật khi chưa sao lưu.
 
-## 10. Chống Lost Update và Deadlock
+## 10. Liên quan: Lost Update và Deadlock
 
-Sau khi đã chống oversell, hệ thống còn xử lý hai lỗi đồng thời ở tầng ghi:
+Sau khi đã chống oversell, tầng ghi còn xử lý hai lỗi đồng thời:
 
-- **Lost Update**: dùng phép ghi tương đối, cột `version` + trigger, và compare-and-set
-  trên trạng thái đăng ký.
-- **Deadlock**: khóa theo thứ tự cố định (lớp → đăng ký → outbox) và tự retry khi
-  PostgreSQL báo `40P01` / `40001` / `55P03`.
+- **Lost Update**: ghi tương đối, cột `version` + trigger, compare-and-set trạng
+  thái đăng ký.
+- **Deadlock**: khóa theo thứ tự cố định và retry khi PostgreSQL báo
+  `40P01` / `40001` / `55P03`.
 
-Chi tiết và cách kiểm chứng: xem [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
+Chi tiết và cách kiểm chứng: xem
+[`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
 
 ```powershell
 npm run migrate:reg        # thêm cột/trigger (idempotent)
 npm run audit:concurrency  # kiểm tra cấu trúc DB
-npm run verify:locks       # kiểm chứng lost update bằng transaction thật
+npm run verify:locks       # kiểm chứng Lost Update bằng transaction thật
 npm run verify:tab-lock    # kiểm chứng khóa khi 1 tài khoản mở 2 tab
 npm run test:reg           # unit test retry deadlock
 ```

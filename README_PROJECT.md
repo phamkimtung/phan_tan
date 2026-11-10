@@ -1,20 +1,28 @@
 # XLink — Project Guide
 
-Tài liệu giới thiệu cấu trúc và cách vận hành dự án đăng ký học phần phân tán. File này được tạo riêng, không thay thế `README.md`.
+Tài liệu này mô tả cấu trúc, cách vận hành và các cơ chế bảo vệ của dự án đăng ký
+học phần phân tán. File này bổ sung cho [`README.md`](./README.md); khi có khác
+biệt, **code trong repo là nguồn sự thật**.
 
 ## 1. Dự án làm gì?
 
-XLink là ứng dụng web cho phép sinh viên:
+XLink là ứng dụng web cho phép:
 
-- Đăng nhập bằng tài khoản sinh viên.
-- Xem lớp học phần đang mở, lọc danh sách theo khoa.
-- Giữ chỗ một lớp học phần và xác nhận tất cả lớp đang giữ chỗ.
+- Sinh viên đăng nhập, xem lớp học phần đang mở và lọc theo khoa.
+- Giữ chỗ (trạng thái `PENDING`) rồi xác nhận tất cả lớp đang giữ (`CONFIRMED`).
 - Hủy lớp đã giữ hoặc đã xác nhận.
-- Xem thời khóa biểu đã xác nhận; trang lịch học chỉ đọc.
-- Tài khoản giảng viên chấm điểm cho sinh viên và hoàn thiện điều kiện tiên quyết.
+- Xem thời khóa biểu các lớp đã xác nhận; trang lịch chỉ đọc.
+- Giảng viên chấm điểm 0–10 (bước 0,1) cho sinh viên đã xác nhận lớp và hoàn
+  thiện dữ liệu điều kiện tiên quyết.
+- Hệ thống chặn đăng ký nếu sinh viên chưa đạt môn tiên quyết, trừ trường hợp
+  học song hành (`SONG_HANH`) đúng học kỳ/năm học.
 
-Gateway áp giới hạn tổng cộng 18 tín chỉ cho các lớp đang giữ và đã xác nhận. Dữ liệu đăng ký được lưu tại database của node khoa và đồng bộ bất đồng bộ sang Shared DB qua Kafka (Outbox Pattern, eventual consistency).
-Giảng viên có thể chấm điểm sinh viên đã xác nhận đăng ký; Evaluate Service lưu điểm trong Shared DB và kiểm tra điều kiện tiên quyết trước khi giữ chỗ hoặc xác nhận học phần.
+Dữ liệu đăng ký được ghi tại **Node DB của khoa sở hữu lớp** và đồng bộ bất đồng
+bộ sang Shared DB qua Kafka (Outbox Pattern, eventual consistency). Redis là lớp
+giảm tải; PostgreSQL là chốt chặn cuối.
+
+> **Không có giới hạn tổng tín chỉ** trong code hiện tại. Trường `so_tin_chi`
+> chỉ dùng để hiển thị số tín chỉ của từng lớp.
 
 ## 2. Kiến trúc tổng quan
 
@@ -22,69 +30,82 @@ Giảng viên có thể chấm điểm sinh viên đã xác nhận đăng ký; E
 Browser
   │ HTTP + session cookie
   ▼
-auth-service (Gateway, port 3000)
+auth-service (Gateway, 3000)
   ├── phục vụ frontend/
-  ├── xác thực tài khoản qua Shared DB
-  ├── tổng hợp danh sách lớp
-  ├── chuyển tiếp chức năng chấm điểm/điều kiện tiên quyết tới Evaluate Service
-  └── điều phối nghiệp vụ tới node khoa
-        ├── registration-service CNTT (port 3001) ── Node DB CNTT
-        ├── registration-service KT   (port 3002) ── Node DB KT
-        └── registration-service CK   (port 3003) ── Node DB CK
+  ├── đăng nhập, session, phân quyền
+  ├── aggregator danh sách lớp từ 3 Node
+  ├── kiểm tra tiên quyết qua Evaluate Service
+  └── router đăng ký/xác nhận/hủy tới Node sở hữu lớp
+        ├── registration-service CNTT (3001) ── Node DB CNTT
+        ├── registration-service KT   (3002) ── Node DB KT
+        └── registration-service CK   (3003) ── Node DB CK
 
-Evaluate Service (port 3004): chấm điểm và kiểm tra điều kiện tiên quyết
-
-Sync Service (port 3005): consumer Kafka, đồng bộ bất đồng bộ đăng ký sang Shared DB
-Shared DB (NeonDB): metadata, tài khoản, và read-model đăng ký
-Kafka: sự kiện đăng ký, giữ chỗ, hủy (Outbox Pattern)
-Redis (Upstash): bộ đếm slot nguyên tử, khóa theo sinh viên, cache đọc và rate limit
+evaluate-service (3004): chấm điểm, kiểm tra tiên quyết
+sync-service     (3005): Kafka consumer → Shared DB
+Shared DB (NeonDB): metadata, tài khoản, kết quả học tập, read-model đăng ký
+Kafka (Aiven): node-cntt-events, node-kt-events, node-ck-events
+Redis (Upstash): slot counter, khóa, cache đọc, rate limit
 ```
 
-Trình duyệt gọi các API qua Gateway. Gateway gửi mã sinh viên tới node trong header `x-user-ma-sv`; không nên mở trực tiếp các node ra Internet.
-Đăng ký được ghi cục bộ tại Node Khoa cùng outbox event; Outbox Publisher đẩy event lên Kafka và Sync Service cập nhật Shared DB theo mô hình eventual consistency. Chi tiết xem `KAFKA_SYNC.md`.
+Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **không
+được mở trực tiếp ra Internet**; chúng tin header nội bộ do Gateway truyền vào.
 
 ## 3. Cấu trúc mã nguồn
 
 | Thư mục/tệp | Trách nhiệm |
 |---|---|
-| `auth-service/server.js` | Express Gateway, phục vụ frontend, xác thực session, aggregator và API đăng ký |
-| `evaluate-service/` | API chấm điểm sinh viên và kiểm tra điều kiện tiên quyết |
-| `auth-service/config/db.js` | Pool kết nối Shared DB và các Node DB |
-| `auth-service/controllers/` | Xử lý đăng nhập và dữ liệu tài khoản |
-| `auth-service/routes/` | Các route xác thực và người dùng |
-| `registration-service/server.js` | Khởi tạo một tiến trình node đăng ký theo `NODE_NAME` và `PORT` |
-| `registration-service/controllers/registrationController.js` | Truy vấn lớp, giữ chỗ, xác nhận hàng loạt và hủy trong transaction |
-| `registration-service/config/db.js` | Chọn Node DB theo `NODE_NAME` |
-| `registration-service/config/kafka.js` | Kafka client (SSL/SASL) cho Outbox Publisher |
-| `registration-service/services/outboxPublisher.js` | Quét outbox và publish event lên Kafka |
-| `registration-service/routes/registrationRoutes.js` | API nội bộ của một node |
-| `registration-service/init-db.js` | Nạp dữ liệu mẫu cho node được chọn |
-| `sync-service/` | Consumer Kafka đồng bộ sự kiện sang Shared DB |
-| `sync-service/services/registrationProjection.js` | Idempotent upsert read-model + dedupe event |
-| `sync-service/migrations/001_shared_sync.sql` | Migration Shared DB cho read-model |
-| `sync-service/migrate.js` | Chạy migration Shared DB |
-| `sync-service/create-topics.js` | Tạo topic Kafka cho các node |
-| `KAFKA_SYNC.md` | Tài liệu chi tiết luồng đồng bộ bất đồng bộ |
-| `frontend/` | HTML, CSS và JavaScript phía trình duyệt |
-| `frontend/js/dashboard.js` | Logic trang tổng quan, đăng ký và lịch học |
-| `frontend/registration.html` | Trang đăng ký và điều chỉnh học phần |
-| `frontend/schedule.html` | Trang xem lịch học |
-| `db.txt` | DDL cho Shared DB và Node DB |
-| `seed.js` | Nạp dữ liệu mẫu vào Shared DB |
-| `.env.example` | Mẫu biến môi trường; tạo `.env` cục bộ từ file này |
-| `package.json` | Scripts điều phối các tiến trình |
+| `auth-service/server.js` | Express Gateway, session, aggregator, router đăng ký, health |
+| `auth-service/config/db.js` | Pool Shared DB + 3 Node DB |
+| `auth-service/controllers/` | Đăng nhập/đăng xuất, thông tin tài khoản, khoa |
+| `auth-service/lib/guards.js` | Rate limit Redis + admission control |
+| `auth-service/lib/nodeClient.js` | Timeout, circuit breaker, bulkhead khi gọi Node/Evaluate |
+| `auth-service/routes/` | `/api/login`, `/api/logout`, `/api/me`, `/api/accounts`, `/api/khoa` |
+| `registration-service/server.js` | Khởi tạo Node theo `NODE_NAME` + `PORT` |
+| `registration-service/controllers/registrationController.js` | Lớp, giữ chỗ, xác nhận hàng loạt, hủy |
+| `registration-service/lib/slotCounter.js` | Lua giữ/hoàn slot Redis nguyên tử |
+| `registration-service/lib/concurrency.js` | Khóa SV, timeout transaction, retry deadlock |
+| `registration-service/lib/classCache.js` | Cache đọc + single flight |
+| `registration-service/services/outboxPublisher.js` | Quét outbox, publish Kafka |
+| `registration-service/services/slotReconciler.js` | Đối soát bộ đếm Redis với DB |
+| `registration-service/migrations/002_concurrency_safety.sql` | Unique index + trigger biên sĩ số |
+| `registration-service/migrations/003_lost_update_deadlock.sql` | `version`, trigger suy ra sĩ số, index |
+| `registration-service/routes/registrationRoutes.js` | API nội bộ Node (đã bọc `asyncHandler`) |
+| `registration-service/init-db.js` | Nạp dữ liệu mẫu cho Node được chọn |
+| `evaluate-service/` | Chấm điểm + kiểm tra tiên quyết |
+| `evaluate-service/services/gradeService.js` | Roster, lưu điểm, ngưỡng đạt 4.0 |
+| `evaluate-service/services/prerequisiteService.js` | Logic `TIEN_QUYET` / `SONG_HANH`, check đơn + batch |
+| `sync-service/` | Kafka consumer, dedupe, upsert read-model |
+| `sync-service/services/registrationProjection.js` | Chuẩn hóa event + upsert idempotent |
+| `sync-service/services/syncConsumer.js` | Retry, commit offset sau DB commit |
+| `shared/redis.js` | Redis client dùng chung, timeout, fail-open |
+| `shared/lock.js` | Khóa `SET NX PX`, chờ ngắn, mở khóa bằng Lua |
+| `shared/runtime.js` | Process guard, HTTP safety, `asyncHandler`, deadline, probe |
+| `frontend/` | HTML/CSS/JS thuần |
+| `frontend/js/dashboard.js` | Tải lớp, đăng ký, xác nhận, hủy, chấm điểm, tiên quyết |
+| `frontend/js/tabSync.js` | Đồng bộ tab + khóa thao tác UI |
+| `db.txt` | DDL Shared DB và Node DB |
+| `seed.js` | Dữ liệu mẫu Shared DB |
+| `.env.example` | Mẫu biến môi trường |
+| `package.json` | Scripts điều phối |
 
 ## 4. Công nghệ và phụ thuộc
 
-- Node.js 18+ và npm.
-- Express cho HTTP API.
-- PostgreSQL/NeonDB cho lưu trữ dữ liệu.
-- Redis (Upstash) cho bộ đếm slot nguyên tử, khóa phân tán, cache đọc và rate limit.
-- `express-session` cho phiên đăng nhập.
-- KafkaJS cho Kafka nếu đã cấu hình thông tin broker.
-- Frontend viết bằng HTML/CSS/JavaScript thuần.
+- Node.js 18+ (khuyến nghị 20+), npm.
+- Express 5 cho `auth-service` và `evaluate-service`; Express 4 cho
+  `registration-service` và `sync-service`. Các route async của Express 4 được
+  bọc `asyncHandler` để lỗi đi vào middleware thay vì làm chết process.
+- PostgreSQL/NeonDB cho lưu trữ.
+- Redis/Upstash: slot counter, khóa phân tán, cache, rate limit.
+- `express-session` cho phiên đăng nhập (lưu trong bộ nhớ process).
+- KafkaJS cho Outbox/Sync khi đã cấu hình broker.
+- Frontend HTML/CSS/JavaScript thuần.
 
-Kafka và Sync Service không bắt buộc để chạy các luồng đăng ký cốt lõi. Nếu chưa cấu hình Kafka, Outbox giữ event `PENDING` và Gateway mặc định ghi trực tiếp Shared DB (`SHARED_SYNC_MODE=sync`). Khi cấu hình Kafka, đặt `SHARED_SYNC_MODE=kafka` để đồng bộ bất đồng bộ qua consumer.
+Kafka và Sync Service **không bắt buộc** cho luồng đăng ký cốt lõi:
+
+- Nếu chưa cấu hình Kafka → Outbox giữ `PENDING`; đặt
+  `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB.
+- Nếu đã cấu hình Kafka → mặc định `SHARED_SYNC_MODE=kafka`; Sync Service cập
+  nhật Shared DB từ event.
 
 ## 5. Cấu hình môi trường
 
@@ -94,73 +115,107 @@ Từ PowerShell tại thư mục gốc:
 Copy-Item .env.example .env
 ```
 
-Điền các biến sau trong `.env`:
+Các biến chính:
 
 | Biến | Ý nghĩa |
 |---|---|
-| `SHARED_DB_URL` | PostgreSQL connection string cho Shared DB |
-| `NODE_CNTT_URL` | PostgreSQL connection string cho Node DB CNTT |
-| `NODE_KT_URL` | PostgreSQL connection string cho Node DB KT |
-| `NODE_CK_URL` | PostgreSQL connection string cho Node DB CK |
-| `UPSTASH_REDIS_URL` | Redis URL (`rediss://...`) cho bộ đếm slot, khóa và cache |
-| `REDIS_ENABLED` | `true`/`false`; tắt Redis để fallback hoàn toàn về DB |
-| `SLOT_COUNTER_TTL_SEC` | TTL bộ đếm slot trên Redis; mặc định `21600` |
-| `SLOT_RECONCILE_INTERVAL_MS` | Chu kỳ đối soát bộ đếm slot với DB; mặc định `60000` |
-| `READ_CACHE_TTL_SEC` | TTL cache danh sách lớp; mặc định `2` giây |
-| `REGISTER_RATE_LIMIT` | Số lần đăng ký tối đa / sinh viên / cửa sổ; mặc định `5` |
-| `REGISTER_RATE_WINDOW_SEC` | Độ dài cửa sổ rate limit; mặc định `10` giây |
-| `REGISTER_MAX_INFLIGHT` | Số request ghi xử lý đồng thời tối đa tại Gateway; mặc định `200` |
-| `PG_POOL_MAX` | Số kết nối tối đa mỗi process tới Neon; mặc định `10` |
-| `DB_LOCK_TIMEOUT_MS` | Thời gian chờ khóa trong transaction; mặc định `3000` |
-| `DB_STATEMENT_TIMEOUT_MS` | Giới hạn thời gian một câu lệnh trong transaction; mặc định `8000` |
+| `SHARED_DB_URL` | PostgreSQL connection string Shared DB |
+| `NODE_CNTT_URL`, `NODE_KT_URL`, `NODE_CK_URL` | Connection string 3 Node DB |
+| `UPSTASH_REDIS_URL` | Redis URL (`rediss://...`) |
+| `REDIS_ENABLED` | `true`/`false`; tắt để fallback hoàn toàn về DB |
+| `REDIS_CONNECT_TIMEOUT_MS`, `REDIS_CMD_TIMEOUT_MS` | Timeout kết nối/lệnh Redis |
+| `SLOT_COUNTER_TTL_SEC` | TTL bộ đếm slot; mặc định `21600` |
+| `SLOT_RECONCILE_INTERVAL_MS` | Chu kỳ đối soát slot; mặc định `60000` |
+| `READ_CACHE_TTL_SEC` | TTL cache đọc; mặc định `2` giây |
+| `CLASS_META_TTL_SEC` | TTL cache metadata lớp ở Gateway; mặc định `30` |
+| `STUDENT_LOCK_TTL_MS`, `STUDENT_LOCK_WAIT_MS` | Khóa theo SV tại Node |
+| `GATEWAY_LOCK_TTL_MS`, `GATEWAY_LOCK_WAIT_MS` | Khóa theo tài khoản tại Gateway |
+| `LOCK_RETRY_MS` | Chu kỳ thử lại khóa; mặc định `40` ms |
+| `REGISTER_RATE_LIMIT` | Số lần đăng ký / SV / cửa sổ; mặc định `5` |
+| `WRITE_RATE_LIMIT` | Số lần ghi khác / SV / cửa sổ; mặc định `10` |
+| `REGISTER_RATE_WINDOW_SEC` | Cửa sổ rate limit; mặc định `10` giây |
+| `REGISTER_MAX_INFLIGHT` | Request ghi đồng thời tối đa ở Gateway; mặc định `200` |
+| `NODE_READ_TIMEOUT_MS` | Timeout GET tới Node; mặc định `2500` |
+| `NODE_WRITE_TIMEOUT_MS` | Timeout POST tới Node; mặc định `8000` |
+| `EVALUATE_TIMEOUT_MS` | Timeout gọi Evaluate; mặc định `2000` |
+| `PREREQUISITE_TIMEOUT_MS` | Hạn riêng cho kiểm tra tiên quyết; mặc định `3000` |
+| `GATEWAY_REQUEST_TIMEOUT_MS` | Hạn toàn request ở Gateway; mặc định `15000` |
+| `NODE_BREAKER_FAILURES` | Số lỗi liên tiếp mở mạch; mặc định `5` |
+| `NODE_BREAKER_OPEN_MS` | Giữ mạch mở; mặc định `10000` |
+| `NODE_BREAKER_HALF_OPEN_MAX` | Số probe half-open; mặc định `1` |
+| `NODE_CLIENT_MAX_INFLIGHT` | Bulkhead mỗi service đích; mặc định `32` |
+| `HEALTH_PROBE_TIMEOUT_MS` | Hạn mỗi probe health; mặc định `1500` |
+| `REQUEST_TIMEOUT_MS` | Hạn request ở registration/evaluate; mặc định `20000` |
+| `SHUTDOWN_TIMEOUT_MS` | Hạn tắt an toàn; mặc định `10000` |
+| `HTTP_REQUEST_TIMEOUT_MS` | Timeout socket request; mặc định `25000` |
+| `HTTP_HEADERS_TIMEOUT_MS` | Timeout nhận header; `.env.example` đặt `66000` |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | Giữ kết nối keep-alive; mặc định `65000` |
+| `PG_POOL_MAX` | Số kết nối tối đa **mỗi pool**; mặc định `10` (một process có thể có nhiều pool) |
+| `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS` | Timeout kết nối/nhàn rỗi |
+| `PG_STATEMENT_TIMEOUT_MS`, `PG_QUERY_TIMEOUT_MS` | Timeout câu lệnh/truy vấn |
+| `DB_LOCK_TIMEOUT_MS` | Chờ khóa transaction; mặc định `3000` |
+| `DB_STATEMENT_TIMEOUT_MS` | Chạy câu lệnh trong transaction; mặc định `8000` |
+| `DEADLOCK_RETRY_MAX` | Số lần thử lại transaction; mặc định `3` |
+| `DEADLOCK_RETRY_BASE_MS` | Backoff cơ sở; mặc định `20` |
+| `DB_ADVISORY_LOCK` | Bật khóa `pg_advisory_xact_lock` theo SV; mặc định `true` |
 | `AUTH_SERVICE_PORT` | Cổng Gateway; mặc định `3000` |
-| `EVALUATE_SERVICE_PORT` | Cổng Evaluate Service; mặc định `3004` |
-| `NODE_CNTT_URL_INTERNAL` | URL Gateway gọi node CNTT; mặc định `http://localhost:3001` |
-| `NODE_KT_URL_INTERNAL` | URL Gateway gọi node KT; mặc định `http://localhost:3002` |
-| `NODE_CK_URL_INTERNAL` | URL Gateway gọi node CK; mặc định `http://localhost:3003` |
-| `EVALUATE_SERVICE_URL` | URL Gateway gọi Evaluate Service; mặc định `http://localhost:3004` |
-| `SESSION_SECRET` | Khóa ký session; dùng chuỗi ngẫu nhiên và không chia sẻ công khai |
+| `EVALUATE_SERVICE_PORT` | Cổng Evaluate; mặc định `3004` |
+| `SYNC_SERVICE_PORT` | Cổng Sync; mặc định `3005` |
+| `NODE_CNTT_URL_INTERNAL`, `NODE_KT_URL_INTERNAL`, `NODE_CK_URL_INTERNAL` | URL nội bộ Gateway gọi Node |
+| `EVALUATE_SERVICE_URL` | URL nội bộ Gateway gọi Evaluate |
+| `SESSION_SECRET` | Khóa ký session; dùng chuỗi ngẫu nhiên |
 | `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker; tùy chọn |
-| `KAFKA_USER`, `KAFKA_PASSWORD` | Thông tin xác thực Kafka; tùy chọn |
-| `KAFKA_SASL_MECHANISM` | `plain`, `scram-sha-256`, `scram-sha-512` hoặc `none` |
+| `KAFKA_USER`, `KAFKA_PASSWORD` | Thông tin xác thực Kafka |
+| `KAFKA_SASL_MECHANISM` | `plain`, `scram-sha-256`, `scram-sha-512`, `none` |
 | `KAFKA_SSL` | Bật/tắt SSL; mặc định `true` |
 | `KAFKA_CA_CERT_PATH` | Đường dẫn `ca.pem` của Aiven |
 | `KAFKA_TOPIC_PREFIX` | Tiền tố topic; mặc định `node` |
-| `SHARED_SYNC_MODE` | `kafka`, `sync` hoặc `dual` |
-| `SYNC_SERVICE_PORT` | Cổng Sync Service; mặc định `3005` |
+| `KAFKA_CONSUMER_GROUP`, `KAFKA_CONSUMER_NAME` | Consumer group/instance |
+| `KAFKA_FROM_BEGINNING` | Đọc từ đầu topic khi khởi động |
 | `OUTBOX_POLL_INTERVAL_MS` | Chu kỳ quét outbox; mặc định `2000` |
-| `OUTBOX_BATCH_SIZE` | Số event mỗi lần publish; mặc định `50` |
+| `OUTBOX_BATCH_SIZE` | Số event mỗi batch; mặc định `50` |
+| `SHARED_SYNC_MODE` | `kafka`, `sync` hoặc `dual` |
+| `SYNC_MAX_RETRIES`, `SYNC_RETRY_BASE_MS`, `SYNC_RESTART_DELAY_MS` | Retry/restart consumer |
 
-Connection string và mật khẩu thật là bí mật. Không ghi chúng vào README, mã nguồn hoặc Git. Các npm scripts ở root tự gán `NODE_NAME`/`PORT` cho ba node, nên `NODE_*_PORT` trong `.env.example` không phải cấu hình được các scripts đó đọc.
+Connection string và mật khẩu thật là bí mật; không ghi vào README, mã nguồn
+hoặc Git. Các script npm tự gán `NODE_NAME`/`PORT` cho 3 Node, nên các biến
+`NODE_*_PORT` trong `.env.example` không được các script đó đọc.
 
 ## 6. Chuẩn bị database
 
-1. Tạo một Shared DB và ba Node DB trên Neon.
-2. Dùng `db.txt` để tạo Shared schema trên Shared DB, sau đó chạy schema node phù hợp trên từng Node DB.
-3. Gateway đồng bộ đăng ký trong bảng Shared DB `dang_ky_hoc_phan`, dùng `ma_lhp` và unique constraint `(ma_sv, ma_lhp)`. Bảng đăng ký trong Node DB riêng biệt, dùng `ma_lop`.
-4. Chạy migration read-model đồng bộ (idempotent) và tạo topic Kafka nếu cần:
+1. Tạo 1 Shared DB và 3 Node DB trên Neon.
+2. Dùng `db.txt` tạo schema Shared DB, sau đó chạy schema Node tương ứng trên
+   từng Node DB.
+3. Chạy migration (idempotent):
 
    ```powershell
+   npm install
+   npm install --prefix auth-service
+   npm install --prefix registration-service
+   npm install --prefix evaluate-service
    npm install --prefix sync-service
+
    npm run migrate:shared
-   npm run migrate:reg      # unique index + trigger chống oversell trên 3 Node DB
-   npm run kafka:topics
+   npm run migrate:reg
+   npm run kafka:topics   # nếu dùng Kafka
    ```
 
-   Nếu `migrate:reg` báo có đăng ký trùng, chạy `npm run audit:slots` để xem chi tiết, sau đó `npm run fix:slots` (chạy thử) và `npm run fix:slots:apply` (ghi thật). Script giữ lại bản ghi `CONFIRMED`/mới nhất, hủy phần trùng và tính lại sĩ số từ dữ liệu thực tế.
+   `migrate:reg` áp dụng `002_concurrency_safety.sql` và
+   `003_lost_update_deadlock.sql` trên cả 3 Node. Nếu phát hiện đăng ký trùng,
+   chạy `npm run audit:slots`, `npm run fix:slots` (dry-run),
+   `npm run fix:slots:apply` rồi `npm run migrate:reg` lại.
 
-5. Chạy dữ liệu mẫu từ thư mục gốc nếu đang thiết lập môi trường phát triển:
+4. Dữ liệu mẫu (chỉ môi trường phát triển):
 
    ```powershell
    npm run seed
    npm run init:reg-db
    ```
 
-Không chạy seed/init trên dữ liệu thật nếu chưa xác nhận ảnh hưởng và có kế hoạch sao lưu.
+Không chạy seed/init/fix trên dữ liệu thật khi chưa xác nhận ảnh hưởng và có
+kế hoạch sao lưu.
 
 ## 7. Cài đặt và khởi động
-
-Tại thư mục gốc:
 
 ```powershell
 npm install
@@ -171,11 +226,12 @@ npm install --prefix sync-service
 npm start
 ```
 
-Mở `http://localhost:3000`. Dừng các dịch vụ bằng `Ctrl+C`.
+Mở `http://localhost:3000`. `npm start` chạy 6 tiến trình: Gateway, Evaluate,
+Sync và 3 Node. `concurrently` tự khởi động lại process thoát bất thường sau
+~1 giây (`--restart-tries -1 --restart-after 1000`) và **không** dùng
+`--kill-others`.
 
-Nếu terminal đang ở thư mục cha chứa `phan_tan`, có thể chạy `npm start` ngay tại đó; lệnh sẽ chuyển tiếp tới scripts khởi động toàn hệ thống trong thư mục `phan_tan`.
-
-Có thể chạy riêng theo các terminal:
+Chạy riêng:
 
 ```powershell
 npm run start:reg
@@ -184,81 +240,146 @@ npm run start:sync
 npm run start:auth
 ```
 
-Các scripts trong `package.json`:
+Các script chính:
 
 | Lệnh | Tác dụng |
 |---|---|
-| `npm start` | Chạy Gateway, Evaluate Service, Sync Service và ba node |
-| `npm run start:auth` | Chạy Gateway |
-| `npm run start:evaluate` | Chạy Evaluate Service |
-| `npm run start:sync` | Chạy Sync Service (Kafka consumer) |
-| `npm run start:reg` | Chạy cả ba node |
-| `npm run start:cntt` | Chạy node CNTT |
-| `npm run start:kt` | Chạy node KT |
-| `npm run start:ck` | Chạy node CK |
-| `npm run dev` | Chạy toàn hệ thống với Node watch mode |
-| `npm run migrate:shared` | Chạy migration read-model trên Shared DB |
-| `npm run migrate:reg` | Áp dụng unique index + trigger chống oversell cho cả ba Node DB |
-| `npm run audit:slots` | Kiểm tra (chỉ đọc) đăng ký trùng, oversell và lệch sĩ số |
-| `npm run fix:slots` | Chạy thử sửa dữ liệu slot (không ghi) |
-| `npm run fix:slots:apply` | Ghi thật: hủy bản ghi trùng và tính lại sĩ số |
-| `npm run verify:slot` | Kiểm chứng bộ đếm slot Redis bằng 50 request đồng thời |
-| `npm run kafka:topics` | Tạo topic `node-*-events` |
-| `npm run test:sync` | Unit test chuẩn hóa event |
-| `npm run seed` | Nạp dữ liệu mẫu Shared DB |
-| `npm run init:reg-db` | Nạp dữ liệu mẫu cho cả ba Node DB |
+| `npm start` | Gateway + Evaluate + Sync + 3 Node, tự restart |
+| `npm run start:auth` | Gateway (3000) |
+| `npm run start:evaluate` | Evaluate (3004) |
+| `npm run start:sync` | Sync (3005) |
+| `npm run start:reg` | Cả 3 Node |
+| `npm run start:cntt` / `start:kt` / `start:ck` | Một Node |
+| `npm run dev` | Toàn hệ thống với `--watch` |
+| `npm run migrate:shared` | Migration Shared DB |
+| `npm run migrate:reg` | Migration 002 + 003 trên 3 Node |
+| `npm run kafka:topics` | Tạo topic Kafka |
+| `npm run seed` | Dữ liệu mẫu Shared DB |
+| `npm run init:reg-db` | Dữ liệu mẫu 3 Node |
+| `npm run audit:slots` | Audit trùng/oversell/lệch sĩ số (chỉ đọc) |
+| `npm run audit:concurrency` | Audit `version`, trigger, sĩ số (chỉ đọc) |
+| `npm run audit:prereq` | Audit tiên quyết/kết quả học tập (chỉ đọc) |
+| `npm run fix:slots` / `fix:slots:apply` | Sửa dữ liệu slot (dry-run / ghi thật) |
+| `npm run verify:slot` | Kiểm chứng slot counter Redis |
+| `npm run verify:locks` | Kiểm chứng Lost Update thật |
+| `npm run verify:tab-lock` | Kiểm chứng khóa 2 tab |
+| `npm run verify:failover` | Kiểm chứng chống treo khi Node sập |
+| `npm run verify:crash` | Kiểm chứng process crash |
+| `npm run test:auth` / `test:evaluate` / `test:reg` / `test:runtime` / `test:sync` | Unit test |
 
 ## 8. Luồng đăng ký học phần
 
-1. Giao diện tải danh sách lớp mở và lớp của sinh viên qua Gateway.
-2. `POST /api/registration/register` gọi node sở hữu lớp. Node kiểm tra lớp và sĩ số, tạo đăng ký `PENDING` cùng việc giữ chỗ và ghi outbox trong một transaction. Gateway trả kết quả ngay; Shared DB được cập nhật sau qua Kafka.
-3. `POST /api/registration/confirm-all` lấy tất cả lớp `PENDING`, xác nhận chúng trên các node liên quan. Mỗi node ghi outbox `COURSE_REGISTERED`; Sync Service cập nhật `CONFIRMED` ở Shared DB.
-4. `POST /api/registration/cancel` chuyển đăng ký thành `CANCELLED`, hoàn lại chỗ ở node, ghi outbox `COURSE_CANCELLED` và đồng bộ Shared DB qua consumer.
-5. Hệ thống giới hạn tổng tín chỉ giữ chỗ/đã xác nhận ở mức 18. Lịch học chỉ hiển thị lớp `CONFIRMED` và không cung cấp thao tác sửa.
-6. Tài khoản có vai trò `GIANG_VIEN` nhập/sửa điểm 0–10 (bước 0,1) cho sinh viên đã xác nhận lớp. Theo yêu cầu hiện tại, mọi tài khoản giảng viên có thể chấm/sửa điểm ở tất cả lớp. Điểm từ 4,0 được ghi trạng thái `DAT`; điểm thấp hơn ghi `KHONG_DAT`.
-7. Khi đăng ký hoặc xác nhận, Gateway đối chiếu điểm `DAT` của môn tiên quyết với `diem_toi_thieu`. Môn `SONG_HANH` cũng được chấp nhận nếu sinh viên đang đăng ký môn đó trong cùng học kỳ và năm học.
+1. Giao diện tải danh sách lớp mở, lớp đã đăng ký và trạng thái tiên quyết qua
+   Gateway.
+2. `POST /api/registration/register`:
+   - Gateway chặn sớm nếu Redis báo hết chỗ.
+   - Gateway đọc `my-classes` từ cả 3 Node; thiếu một Node → `503`, không ghi.
+   - Gateway lấy đúng lớp đích, gọi Evaluate kiểm tra tiên quyết.
+   - Gateway kiểm tra trùng lịch, rồi gọi Node sở hữu lớp.
+   - Node giữ slot Redis (nếu có), mở transaction DB, `INSERT` đăng ký
+     `PENDING` + outbox `COURSE_HELD`, commit.
+3. `POST /api/registration/confirm-all`:
+   - Đọc tất cả lớp `PENDING` từ 3 Node; thiếu Node → `503`, không xác nhận.
+   - Kiểm tra lại tiên quyết cho từng lớp `PENDING`.
+   - Gọi `confirm-batch` trên từng Node; Node chuyển `PENDING → CONFIRMED` bằng
+     compare-and-set và ghi outbox `COURSE_REGISTERED`.
+4. `POST /api/registration/cancel`:
+   - Node khóa lớp theo thứ tự cố định, chuyển trạng thái sang `CANCELLED`
+     bằng compare-and-set, hoàn slot đúng một lần, ghi outbox `COURSE_CANCELLED`.
+5. Sync Service tiêu thụ event và cập nhật read-model Shared DB. Đây là
+   eventual consistency; Gateway trả kết quả trước khi Shared DB cập nhật.
+6. Giảng viên chấm điểm 0–10 (tối đa 1 chữ số thập phân) cho sinh viên đã xác
+   nhận lớp. Điểm `>= 4.0` → `DAT`; thấp hơn → `KHONG_DAT`.
+7. Khi đăng ký/xác nhận, Evaluate đối chiếu điểm `DAT` với `diem_toi_thieu`.
+   `SONG_HANH` được chấp nhận nếu sinh viên đang đăng ký môn tiên quyết trong
+   cùng `hoc_ky` và `nam_hoc`.
 
-Node ghi outbox event trong cùng transaction đăng ký. Outbox Publisher publish event lên Kafka, Sync Service tiêu thụ và upsert Shared DB; đây là mô hình eventual consistency. Nếu chưa cấu hình Kafka, đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp như trước.
+Node ghi outbox trong cùng transaction nghiệp vụ. Nếu chưa cấu hình Kafka, đặt
+`SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB.
 
-### Chống oversell và nghẽn DB khi traffic cao
+### Chống oversell và nghẽn DB
 
-Khi hàng nghìn sinh viên cùng tranh slot cuối, node thử giữ "vé" bằng script Lua nguyên tử trên Redis; chỉ đúng số slot còn lại được đi tiếp vào transaction Neon, phần còn lại bị từ chối trong ~1ms. Gateway cũng chặn sớm nếu bộ đếm Redis báo lớp đã hết chỗ, trước khi gọi Evaluate Service hay các node.
+- Redis Lua giữ/hoàn slot nguyên tử (`slot:avail:*`, `slot:holders:*`).
+- Gateway chặn sớm `CLASS_FULL` nếu bộ đếm Redis bằng 0.
+- Node dùng `UPDATE ... WHERE si_so_con_lai > 0 AND si_so_da_dang_ky < si_so_toi_da`.
+- Unique index `uq_dang_ky_active_sv_lop` chặn double-submit.
+- Trigger `trg_lop_slot_bounds` từ chối sĩ số vượt biên hoặc âm.
+- Trigger `trg_lop_a_derive_slots` tự tính `si_so_con_lai` từ
+  `si_so_toi_da - si_so_da_dang_ky`.
+- Redis lỗi → fail-open; DB vẫn là chốt chặn cuối.
 
-Transaction đăng ký dùng `UPDATE lop_hoc_phan ... WHERE si_so_con_lai > 0 AND si_so_da_dang_ky < si_so_toi_da`, unique index cho đăng ký còn hiệu lực `(ma_sv, ma_lop)` và trigger DB `trg_lop_slot_bounds`. Vì vậy kể cả khi Redis gặp sự cố hoặc dữ liệu cache bị lệch, PostgreSQL vẫn là chốt chặn cuối và không thể bán quá slot. Chi tiết xem [`CHONG_OVERSALE.md`](CHONG_OVERSALE.md).
+Chi tiết: [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md) và
+[`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
+
+### Chống treo khi Node sập
+
+- Mọi lời gọi Node/Evaluate có timeout + circuit breaker + bulkhead.
+- Đọc danh sách lớp: partial + header `X-Degraded-Nodes`.
+- Ghi (đăng ký/xác nhận): fail-closed nếu thiếu dữ liệu Node.
+- `/api/health/live` tách khỏi `/api/health` để load balancer không giết Gateway
+  chỉ vì một Node sập.
+
+Chi tiết: [`CHONG_NODE_SAP.md`](./CHONG_NODE_SAP.md).
+
+### Chống process crash và cascading failure
+
+- `shared/runtime.js`: process guard, HTTP safety, error handler, deadline, probe.
+- Outbox publisher luôn reschedule trong `finally`, không nuốt lỗi.
+- Supervisors (`concurrently`) restart process thoát mã 1.
+- Bulkhead giới hạn lời gọi đồng thời tới mỗi service.
+
+Chi tiết: [`CHONG_CRASH_CASCADING.md`](./CHONG_CRASH_CASCADING.md).
 
 ## 9. API quan trọng
 
-Các endpoint bên dưới được gọi qua `http://localhost:3000`. Endpoint nghiệp vụ yêu cầu đăng nhập, trừ khi nêu khác.
+Các endpoint dưới đây gọi qua `http://localhost:3000`. Endpoint nghiệp vụ yêu
+cầu đăng nhập, trừ khi nêu khác.
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
-| `POST` | `/api/login` | Đăng nhập `{ "username": "...", "password": "..." }` |
+| `POST` | `/api/login` | Đăng nhập `{ "username", "password" }` |
 | `POST` | `/api/logout` | Hủy session |
 | `GET` | `/api/me` | Tài khoản hiện tại |
-| `GET` | `/api/accounts` | Danh sách tài khoản, chỉ ADMIN |
+| `GET` | `/api/accounts` | Danh sách tài khoản (ADMIN) |
 | `GET` | `/api/khoa` | Danh sách khoa |
-| `GET` | `/api/health` | Kiểm tra DB và khả năng gọi các node |
-| `GET` | `/api/registration/periods` | Các đợt đăng ký |
-| `GET` | `/api/registration/courses` | Danh mục môn; hỗ trợ `?ma_khoa=CNTT` |
-| `GET` | `/api/registration/classes` | Các lớp đang mở trên các node |
-| `GET` | `/api/registration/my-classes` | Lớp đang giữ chỗ hoặc đã xác nhận |
-| `POST` | `/api/registration/register` | Giữ chỗ lớp, body `{ "ma_lop": "..." }` |
-| `POST` | `/api/registration/confirm-all` | Xác nhận tất cả lớp đang giữ chỗ |
-| `POST` | `/api/registration/cancel` | Hủy lớp, body `{ "ma_lop": "..." }` |
-| `GET` | `/api/grades` | Danh sách sinh viên đã xác nhận lớp, chỉ `GIANG_VIEN` |
-| `GET` | `/api/grades/:ma_sv/prerequisite-courses` | Các lớp môn tiên quyết của sinh viên, chỉ `GIANG_VIEN` |
-| `POST` | `/api/grades` | Lưu/sửa điểm, body `{ "ma_sv": "...", "ma_lop": "...", "diem_so": 8.5 }`, chỉ `GIANG_VIEN` |
+| `GET` | `/api/health` | Readiness: DB, Node, Evaluate, Redis, breaker |
+| `GET` | `/api/health/live` | Liveness Gateway |
+| `GET` | `/api/registration/periods` | Đợt đăng ký |
+| `GET` | `/api/registration/courses` | Môn học; `?ma_khoa=CNTT` |
+| `GET` | `/api/registration/classes` | Lớp đang mở từ 3 Node |
+| `GET` | `/api/registration/prerequisites` | Trạng thái tiên quyết cho UI |
+| `GET` | `/api/registration/my-classes` | Lớp đang giữ/đã xác nhận |
+| `POST` | `/api/registration/register` | Giữ chỗ; `{ "ma_lop": "..." }` |
+| `POST` | `/api/registration/confirm-all` | Xác nhận tất cả lớp đang giữ |
+| `POST` | `/api/registration/cancel` | Hủy lớp; `{ "ma_lop": "..." }` |
+| `GET` | `/api/grades` | Sinh viên đã xác nhận (GIANG_VIEN) |
+| `GET` | `/api/grades/:ma_sv/prerequisite-courses` | Môn tiên quyết của SV (GIANG_VIEN) |
+| `POST` | `/api/grades` | Lưu/sửa điểm (GIANG_VIEN) |
 
-Các node cũng expose `/health` và API đăng ký dưới `/api/registration`; Evaluate Service expose API nội bộ chấm điểm và kiểm tra tiên quyết. Gateway gọi các dịch vụ này và bảo vệ API chấm điểm bằng session cùng quyền `GIANG_VIEN`.
+Node cũng expose `/health`, `/health/live` và các API `/api/registration/*`
+tương ứng; Evaluate và Sync expose API nội bộ/health riêng. Xem
+[`README.md`](./README.md#9-api) để có bảng đầy đủ.
 
 ## 10. Dữ liệu demo và xử lý sự cố
 
-`seed.js` tạo tài khoản demo `sv001`, `sv002`, `sv003`, `admin`, `gv001`; mật khẩu seed ban đầu là `123456`. Chỉ sử dụng tài khoản này ở môi trường phát triển.
+`seed.js` tạo tài khoản demo `sv001`, `sv002`, `sv003`, `gv001`, `admin`;
+mật khẩu seed ban đầu là `123456`. Chỉ dùng ở môi trường phát triển.
 
-- **Không đăng nhập được**: kiểm tra Shared DB, trạng thái tài khoản và thông tin đăng nhập.
-- **Bị đưa về trang đăng nhập sau khi restart Gateway**: session đang được giữ trong bộ nhớ; đăng nhập lại.
-- **Một khoa không tải lớp**: xem `GET /api/health`, kiểm tra tiến trình node, `NODE_NAME`, URL nội bộ và port.
-- **Không đồng bộ NeonDB**: kiểm tra `GET :3005/health`, consumer group, bảng `processed_event`, và trạng thái outbox tại node. Chạy `npm run migrate:shared` nếu thiếu bảng/cột.
-- **Outbox luôn PENDING**: kiểm tra `KAFKA_*`, `ca.pem`, log `[Outbox]`; `GET :3001/health` hiển thị `outboxPending`.
-- **Không có event Kafka**: kiểm tra `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_CA_CERT_PATH`; xem `KAFKA_SYNC.md`.
-- **Muốn tắt đồng bộ bất đồng bộ**: đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB.
+| Hiện tượng | Kiểm tra |
+|---|---|
+| Không đăng nhập được | Shared DB, trạng thái tài khoản, thông tin đăng nhập |
+| Bị đưa về trang đăng nhập sau restart Gateway | Session lưu trong bộ nhớ; đăng nhập lại |
+| Một khoa không tải lớp | `GET /api/health`, tiến trình Node, `NODE_NAME`, URL nội bộ, port |
+| Đăng ký trả `503 NODE_UNAVAILABLE` | Một Node không phản hồi; xem `nodes` trong `/api/health` |
+| Đăng ký trả `400 PREREQUISITE_NOT_MET` | Chưa đạt tiên quyết/song hành sai kỳ; xem `MON_TIEN_QUYET.md` |
+| `429 ACCOUNT_BUSY` | Tab/trình duyệt khác đang ghi cùng tài khoản |
+| `503 SERVICE_BUSY` / `OVERLOADED` | Bulkhead/admission; kiểm tra `breakers`, `inflight` |
+| Không đồng bộ NeonDB | `GET :3005/health`, consumer group, `processed_event`, outbox |
+| Outbox luôn `PENDING` | `KAFKA_*`, `ca.pem`, log `[Outbox]`, `GET :3001/health` |
+| Không có event Kafka | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_CA_CERT_PATH` |
+| Muốn tắt đồng bộ bất đồng bộ | Đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB |
+
+Khi một Node sập, đọc dữ liệu vẫn partial nhưng ghi vào Node đó bị chặn. Khi
+Evaluate sập, đăng ký bị chặn (fail-closed) vì không xác minh được tiên quyết.
+Khi Redis sập, đăng ký vẫn chạy nhưng tải lên Neon tăng và khóa 2 tab có thể
+không hiệu lực (DB vẫn chặn oversell/trùng lớp).
