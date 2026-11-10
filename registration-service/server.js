@@ -32,6 +32,8 @@ const registrationRoutes = require('./routes/registrationRoutes');
 const { isKafkaEnabled, topicForNode, disconnectProducer } = require('./config/kafka');
 const { startOutboxPublisher, stopOutboxPublisher } = require('./services/outboxPublisher');
 const { startSlotReconciler, stopSlotReconciler } = require('./services/slotReconciler');
+const { startHoldExpiry, stopHoldExpiry } = require('./services/holdExpiry');
+const { holdTtlMinutes } = require('./lib/holdPolicy');
 const { initRedis, closeRedis, redisInfo } = require('../shared/redis');
 const {
     installProcessGuards,
@@ -111,6 +113,11 @@ app.get('/health', asyncHandler(async (req, res) => {
         },
         redis: redisInfo(),
         outboxPending,
+        holdExpiry: {
+            ttlMinutes: holdTtlMinutes(),
+            sweepIntervalMs: Math.max(1000, Number(process.env.HOLD_EXPIRY_SWEEP_INTERVAL_MS || 15000)),
+            enabled: String(process.env.HOLD_EXPIRY_ENABLED || 'true').toLowerCase() !== 'false',
+        },
         timestamp: new Date().toISOString(),
     });
 }));
@@ -154,7 +161,11 @@ const server = app.listen(PORT, () => {
     // vẫn chạy bình thường với DB là chốt chặn cuối.
     initRedis({ label: `registration/${process.env.NODE_NAME || 'CNTT'}` })
         .catch(() => null)
-        .finally(() => startSlotReconciler());
+        .finally(() => {
+            startSlotReconciler();
+            // Dọn hold PENDING quá hạn (mặc định 5 phút) + phát outbox CANCELLED.
+            startHoldExpiry();
+        });
 });
 
 installHttpSafety(server);
@@ -163,8 +174,12 @@ installProcessGuards({
     server,
     onShutdown: async () => {
         stopSlotReconciler();
-        await stopOutboxPublisher();
-        await Promise.allSettled([disconnectProducer(), closeRedis()]);
+        await Promise.allSettled([
+            stopHoldExpiry(),
+            stopOutboxPublisher(),
+            disconnectProducer(),
+            closeRedis(),
+        ]);
     },
 });
 

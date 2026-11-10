@@ -3,6 +3,8 @@ const crypto = require('crypto');
 const { pool, NODE_NAME } = require('../config/db');
 const slots = require('../lib/slotCounter');
 const cache = require('../lib/classCache');
+const { buildOutboxPayload } = require('../lib/outboxPayload');
+const { holdTtlMinutes, expireStudentHoldsTx } = require('../lib/holdPolicy');
 const {
     withStudentLock,
     withTransactionRetry,
@@ -11,23 +13,6 @@ const {
     isOverloadError,
     isRetryableConflict,
 } = require('../lib/concurrency');
-
-// Payload outbox dùng chung: chứa đủ dữ liệu để consumer ghi projection sang Shared DB.
-function buildOutboxPayload(registration) {
-    return {
-        ma_gd: registration.ma_gd,
-        ma_sv: registration.ma_sv,
-        ma_lop: registration.ma_lop,
-        ma_mon: registration.ma_mon,
-        ma_khoa: registration.ma_khoa || NODE_NAME,
-        hoc_ky: registration.hoc_ky,
-        nam_hoc: registration.nam_hoc,
-        trang_thai: registration.trang_thai,
-        thoi_gian_dang_ky: registration.thoi_gian_dang_ky || new Date().toISOString(),
-        thoi_gian_huy: registration.thoi_gian_huy || null,
-        node: NODE_NAME,
-    };
-}
 
 function overloadResponse(res) {
     return res.status(503).json({
@@ -48,6 +33,28 @@ async function invalidateAfterWrite(maSv, maLop) {
         cache.classesKey(NODE_NAME),
         cache.myClassesKey(NODE_NAME, maSv),
         maLop ? cache.classKey(NODE_NAME, maLop) : null,
+    ]);
+}
+
+// Chỉ gọi SAU khi transaction đã COMMIT. `skipLops` dùng cho trường hợp vừa
+// đăng ký lại đúng lớp vừa hết hạn: Redis holders chỉ lưu maSv (không lưu
+// ma_gd), nên release lớp đó sẽ xóa nhầm vé mới vừa giữ.
+async function invalidateAfterHoldsExpired(maSv, expiredHolds, skipLops = []) {
+    if (!Array.isArray(expiredHolds) || expiredHolds.length === 0) return;
+    const skip = new Set(skipLops.filter(Boolean));
+
+    for (const row of expiredHolds) {
+        if (skip.has(row.ma_lop)) continue;
+        await slots.release(row.ma_lop, maSv).catch(() => {});
+    }
+
+    await cache.invalidate([
+        cache.classesKey(NODE_NAME),
+        cache.myClassesKey(NODE_NAME, maSv),
+        ...expiredHolds
+            .map(row => row.ma_lop)
+            .filter(maLop => !skip.has(maLop))
+            .map(maLop => cache.classKey(NODE_NAME, maLop)),
     ]);
 }
 
@@ -181,6 +188,19 @@ async function getInternalMyClasses(req, res) {
                         dk.ma_lop,
                         dk.trang_thai,
                         dk.thoi_gian_dang_ky,
+                        dk.han_giu_cho,
+                        CASE
+                            WHEN dk.trang_thai = 'PENDING' THEN GREATEST(
+                                0,
+                                FLOOR(EXTRACT(EPOCH FROM (
+                                    COALESCE(
+                                        dk.han_giu_cho,
+                                        dk.thoi_gian_dang_ky + ($2::numeric * INTERVAL '1 minute')
+                                    ) - CURRENT_TIMESTAMP
+                                )))
+                            )::int
+                            ELSE NULL
+                        END AS giay_con_lai,
                         l.ma_mon,
                         m.ten_mon,
                         m.so_tin_chi,
@@ -203,9 +223,19 @@ async function getInternalMyClasses(req, res) {
                     JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
                     LEFT JOIN mon_hoc    m ON m.ma_mon = l.ma_mon
                     LEFT JOIN giang_vien g ON g.ma_gv = l.ma_gv
-                    WHERE dk.ma_sv = $1 AND dk.trang_thai IN ('PENDING','CONFIRMED')
+                    WHERE dk.ma_sv = $1
+                      AND (
+                            dk.trang_thai = 'CONFIRMED'
+                            OR (
+                                dk.trang_thai = 'PENDING'
+                                AND COALESCE(
+                                        dk.han_giu_cho,
+                                        dk.thoi_gian_dang_ky + ($2::numeric * INTERVAL '1 minute')
+                                    ) > CURRENT_TIMESTAMP
+                            )
+                      )
                     ORDER BY dk.thoi_gian_dang_ky DESC
-                `, [maSv]);
+                `, [maSv, holdTtlMinutes()]);
                 return result.rows;
             },
         );
@@ -238,21 +268,21 @@ async function internalRegister(req, res) {
     // Thử giữ vé Redis trước khi chạm Neon. Nếu bộ đếm chưa tồn tại,
     // script trả "unknown" và không thay đổi gì; lúc đó transaction DB
     // sẽ khởi tạo bộ đếm từ si_so_con_lai.
+    //
+    // "already" KHÔNG còn bị từ chối ngay: vé đó có thể là tàn dư của một
+    // hold đã hết hạn. Transaction bên dưới sẽ dọn hold hết hạn trước, kiểm
+    // tra trùng thật sự rồi mới quyết định giữ vé mới hay từ chối.
     let reservedInRedis = false;
     try {
         const gate = await slots.tryReserve(ma_lop, maSv, null);
         if (gate.decision === 'full') return fullResponse(res);
-        if (gate.decision === 'already') {
-            return res.status(409).json({
-                error: 'Bạn đã giữ chỗ lớp này rồi.',
-                code: 'ALREADY_HELD',
-            });
-        }
         reservedInRedis = gate.decision === 'reserved';
     } catch (err) {
         // Redis lỗi -> đi tiếp, DB là chốt chặn cuối.
         console.warn('[internalRegister] Redis gate lỗi:', err.message);
     }
+
+    const ttlMinutes = holdTtlMinutes();
 
     let outcome;
     try {
@@ -275,6 +305,12 @@ async function internalRegister(req, res) {
                         // Serialize mọi thao tác cùng một sinh viên ở tầng DB.
                         await lockStudentTx(client, maSv);
 
+                        // Dọn hold quá hạn của chính SV TRƯỚC khi kiểm tra trùng.
+                        // Nếu không, unique index (PENDING/CONFIRMED) sẽ chặn SV
+                        // đăng ký lại đúng lớp vừa hết hạn giữ chỗ.
+                        // Chỉ commit danh sách này khi transaction thành công.
+                        const expiredHolds = await expireStudentHoldsTx(client, maSv);
+
                         const infoRes = await client.query(`
                             SELECT ma_mon, ma_khoa, hoc_ky, nam_hoc, trang_thai,
                                    si_so_toi_da, si_so_da_dang_ky, si_so_con_lai
@@ -292,24 +328,7 @@ async function internalRegister(req, res) {
                             return { status: 400, body: { error: 'Lớp đã đóng.' } };
                         }
 
-                        // Chưa giữ vé (Redis chưa có bộ đếm / vừa lỗi) -> thử giữ với sĩ số DB.
-                        if (!held) {
-                            const gate = await slots.tryReserve(ma_lop, maSv, info.si_so_con_lai);
-                            if (gate.decision === 'full') {
-                                await client.query('ROLLBACK');
-                                return { status: 409, body: { error: 'Lớp đã hết chỗ.', code: 'CLASS_FULL' } };
-                            }
-                            if (gate.decision === 'already') {
-                                await client.query('ROLLBACK');
-                                return {
-                                    status: 409,
-                                    body: { error: 'Bạn đã giữ chỗ lớp này rồi.', code: 'ALREADY_HELD' },
-                                };
-                            }
-                            held = gate.decision === 'reserved';
-                        }
-
-                        // Check đăng ký trùng lớp này
+                        // Check đăng ký trùng lớp này (hold quá hạn đã bị dọn ở trên)
                         const dup = await client.query(`
                             SELECT 1 FROM dang_ky_hoc_phan
                             WHERE ma_sv = $1 AND ma_lop = $2
@@ -339,6 +358,29 @@ async function internalRegister(req, res) {
                             };
                         }
 
+                        // Chưa giữ vé (Redis chưa có bộ đếm / vừa lỗi / vé cũ)
+                        // -> thử giữ với sĩ số DB. Chỉ làm bước này SAU khi đã
+                        // chắc chắn không còn đăng ký hiệu lực, để không hoàn
+                        // nhầm vé của một hold đang còn hiệu lực.
+                        if (!held) {
+                            let gate = await slots.tryReserve(ma_lop, maSv, info.si_so_con_lai);
+                            if (gate.decision === 'full') {
+                                await client.query('ROLLBACK');
+                                return { status: 409, body: { error: 'Lớp đã hết chỗ.', code: 'CLASS_FULL' } };
+                            }
+                            if (gate.decision === 'already') {
+                                // DB không còn đăng ký hiệu lực => vé Redis là tàn dư.
+                                await slots.release(ma_lop, maSv).catch(() => {});
+                                gate = await slots.tryReserve(ma_lop, maSv, info.si_so_con_lai);
+                                if (gate.decision === 'full') {
+                                    await client.query('ROLLBACK');
+                                    return { status: 409, body: { error: 'Lớp đã hết chỗ.', code: 'CLASS_FULL' } };
+                                }
+                            }
+                            // 'unknown' (Redis lỗi) -> vẫn đi tiếp, DB là chốt chặn cuối.
+                            held = gate.decision === 'reserved';
+                        }
+
                         // Reserve slot — atomic, điều kiện kép để không bao giờ vượt sĩ số.
                         // Đây là phép `col = col + 1` (không phải đọc lên rồi ghi đè),
                         // nên hai transaction đồng thời không thể làm mất cập nhật của nhau.
@@ -360,13 +402,18 @@ async function internalRegister(req, res) {
                             return { status: 409, body: { error: 'Lớp đã hết chỗ hoặc đã đóng.', code: 'CLASS_FULL' } };
                         }
 
-                        // Ghi slot đang giữ; hoàn tất đăng ký bằng thao tác xác nhận hàng loạt.
+                        // Ghi slot đang giữ kèm hạn xác nhận. Hết hạn -> job nền
+                        // hoặc chính transaction đăng ký sau đó sẽ hủy và hoàn slot.
                         const inserted = await client.query(`
                             INSERT INTO dang_ky_hoc_phan
                                 (ma_gd, ma_sv, ma_lop, hoc_ky, nam_hoc, trang_thai, han_giu_cho)
-                            VALUES ($1, $2, $3, $4, $5, 'PENDING', NULL)
-                            RETURNING thoi_gian_dang_ky
-                        `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc]);
+                            VALUES (
+                                $1, $2, $3, $4, $5, 'PENDING',
+                                CURRENT_TIMESTAMP + ($6::numeric * INTERVAL '1 minute')
+                            )
+                            RETURNING thoi_gian_dang_ky, han_giu_cho
+                        `, [maGd, maSv, ma_lop, info.hoc_ky, info.nam_hoc, ttlMinutes]);
+                        const holdExpiry = inserted.rows[0]?.han_giu_cho || null;
 
                         // Outbox event (cùng transaction) — Outbox Publisher sẽ đẩy lên Kafka.
                         await client.query(`
@@ -383,6 +430,7 @@ async function internalRegister(req, res) {
                             nam_hoc: info.nam_hoc,
                             trang_thai: 'PENDING',
                             thoi_gian_dang_ky: inserted.rows[0]?.thoi_gian_dang_ky,
+                            han_giu_cho: holdExpiry,
                         }))]);
 
                         await client.query('COMMIT');
@@ -393,8 +441,15 @@ async function internalRegister(req, res) {
                                 ok: true,
                                 ma_gd: maGd,
                                 trang_thai: 'PENDING',
-                                message: `Đã giữ chỗ lớp ${ma_lop} tại khoa ${NODE_NAME}.`,
+                                han_giu_cho: holdExpiry,
+                                het_han_sau_phut: ttlMinutes,
+                                message: `Đã giữ chỗ lớp ${ma_lop} tại khoa ${NODE_NAME}. `
+                                    + `Vui lòng xác nhận trong ${ttlMinutes} phút; quá hạn giữ chỗ sẽ tự động hủy.`,
                             },
+                            // Chỉ có giá trị khi transaction đã COMMIT. Caller dùng
+                            // để hoàn Redis/cache sau khi commit.
+                            expiredHolds,
+                            redisHoldLops: held ? [ma_lop] : [],
                         };
                     } catch (err) {
                         try { await client.query('ROLLBACK'); } catch { /* ignore */ }
@@ -450,6 +505,9 @@ async function internalRegister(req, res) {
 
     if (outcome && outcome.status === 200) {
         await invalidateAfterWrite(maSv, ma_lop);
+        // Hoàn Redis cho các hold vừa hết hạn (đã commit). Bỏ qua lớp vừa
+        // đăng ký lại để không xóa nhầm vé Redis mới.
+        await invalidateAfterHoldsExpired(maSv, outcome.expiredHolds, outcome.redisHoldLops);
     }
     return res.status(outcome.status).json(outcome.body);
 }
@@ -465,6 +523,8 @@ async function internalConfirmBatch(req, res) {
         return res.status(400).json({ error: 'Thiếu mã SV hoặc danh sách lớp cần xác nhận.' });
     }
 
+    const ttlMinutes = holdTtlMinutes();
+
     let outcome;
     try {
         outcome = await withStudentLock(maSv, async () => {
@@ -474,11 +534,15 @@ async function internalConfirmBatch(req, res) {
                     await beginTransaction(client);
                     await lockStudentTx(client, maSv);
 
+                    // Dọn hold quá hạn TRƯỚC khi xác nhận. Hold đã hết hạn
+                    // không bao giờ được "hồi sinh" thành CONFIRMED.
+                    const expiredHolds = await expireStudentHoldsTx(client, maSv);
+
                     // ORDER BY ma_lop: mọi transaction khóa nhiều dòng theo CÙNG
                     // một thứ tự, nên không thể tạo chu trình chờ nhau (deadlock).
                     const registrations = await client.query(`
                         SELECT dk.ma_gd, dk.ma_lop, dk.trang_thai, dk.hoc_ky, dk.nam_hoc,
-                               dk.thoi_gian_dang_ky, l.ma_mon, l.ma_khoa
+                               dk.thoi_gian_dang_ky, dk.han_giu_cho, l.ma_mon, l.ma_khoa
                         FROM dang_ky_hoc_phan dk
                         JOIN lop_hoc_phan l ON l.ma_lop = dk.ma_lop
                         WHERE dk.ma_sv = $1 AND dk.ma_lop = ANY($2::varchar[])
@@ -487,28 +551,41 @@ async function internalConfirmBatch(req, res) {
                         FOR UPDATE OF dk
                     `, [maSv, maLops]);
 
-                    if (registrations.rowCount !== maLops.length) {
-                        await client.query('ROLLBACK');
-                        return {
-                            status: 404,
-                            body: { error: 'Một hoặc nhiều lớp không có slot đang giữ để xác nhận.' },
-                        };
-                    }
+                    const activeByLop = new Map(registrations.rows.map(row => [row.ma_lop, row]));
+                    const missing = maLops.filter(maLop => !activeByLop.has(maLop));
 
-                    const pending = registrations.rows.filter(row => row.trang_thai === 'PENDING');
                     let confirmedCount = 0;
-                    for (const row of pending) {
-                        // Compare-and-set: chỉ chuyển PENDING -> CONFIRMED.
-                        // Nếu transaction khác đã hủy/xác nhận trước, rowCount = 0
-                        // và ta bỏ qua thay vì ghi đè trạng thái mới hơn.
+                    const confirmedLops = [];
+                    const expiredNow = [];
+
+                    for (const row of registrations.rows) {
+                        // Đã CONFIRMED trước đó: vẫn tính là lớp hợp lệ để
+                        // Gateway không đồng bộ thiếu.
+                        if (row.trang_thai === 'CONFIRMED') {
+                            confirmedLops.push(row.ma_lop);
+                            continue;
+                        }
+
+                        // Compare-and-set: chỉ chuyển PENDING -> CONFIRMED khi
+                        // vẫn còn hạn. Nếu transaction khác đã hủy/xác nhận
+                        // trước, rowCount = 0 và ta bỏ qua thay vì ghi đè.
                         const updated = await client.query(`
                             UPDATE dang_ky_hoc_phan
                             SET trang_thai = 'CONFIRMED', han_giu_cho = NULL
-                            WHERE ma_gd = $1 AND trang_thai = 'PENDING'
+                            WHERE ma_gd = $1
+                              AND trang_thai = 'PENDING'
+                              AND COALESCE(
+                                    han_giu_cho,
+                                    thoi_gian_dang_ky + ($2::numeric * INTERVAL '1 minute')
+                                  ) > CURRENT_TIMESTAMP
                             RETURNING version
-                        `, [row.ma_gd]);
-                        if (updated.rowCount === 0) continue;
+                        `, [row.ma_gd, ttlMinutes]);
+                        if (updated.rowCount === 0) {
+                            expiredNow.push(row.ma_lop);
+                            continue;
+                        }
                         confirmedCount += 1;
+                        confirmedLops.push(row.ma_lop);
 
                         await client.query(`
                             INSERT INTO outbox_event
@@ -529,14 +606,35 @@ async function internalConfirmBatch(req, res) {
 
                     await client.query('COMMIT');
 
+                    const expiredLops = [...new Set([...missing, ...expiredNow])];
+
+                    // Không còn lớp nào xác nhận được: trả lỗi rõ ràng để
+                    // Gateway không đồng bộ CONFIRMED cho hold đã hết hạn.
+                    if (confirmedLops.length === 0) {
+                        return {
+                            status: 409,
+                            body: {
+                                error: 'Các lớp đang giữ chỗ đã hết hạn hoặc không còn hiệu lực. Vui lòng đăng ký lại.',
+                                code: 'HOLD_EXPIRED',
+                                ma_lop_het_han: expiredLops,
+                            },
+                            expiredHolds,
+                        };
+                    }
+
                     return {
                         status: 200,
                         body: {
                             ok: true,
                             trang_thai: 'CONFIRMED',
-                            ma_lop: maLops,
-                            message: `Đã xác nhận ${confirmedCount} lớp tại khoa ${NODE_NAME}.`,
+                            ma_lop: confirmedLops,
+                            ma_lop_het_han: expiredLops,
+                            message: `Đã xác nhận ${confirmedCount} lớp tại khoa ${NODE_NAME}.`
+                                + (expiredLops.length > 0
+                                    ? ` ${expiredLops.length} lớp đã hết hạn giữ chỗ và bị hủy.`
+                                    : ''),
                         },
+                        expiredHolds,
                     };
                 } catch (err) {
                     try { await client.query('ROLLBACK'); } catch { /* ignore */ }
@@ -579,6 +677,11 @@ async function internalConfirmBatch(req, res) {
 
     if (outcome && outcome.status === 200) {
         await cache.invalidate(cache.myClassesKey(NODE_NAME, maSv));
+    }
+    // Hold hết hạn đã được hủy và COMMIT (kể cả khi trả 409 vì không còn
+    // lớp nào xác nhận được) -> hoàn Redis + xóa cache.
+    if (outcome && Array.isArray(outcome.expiredHolds) && outcome.expiredHolds.length > 0) {
+        await invalidateAfterHoldsExpired(maSv, outcome.expiredHolds);
     }
     return res.status(outcome.status).json(outcome.body);
 }
@@ -624,7 +727,8 @@ async function internalCancel(req, res) {
                     const cancelRes = await client.query(`
                         UPDATE dang_ky_hoc_phan
                         SET trang_thai    = 'CANCELLED',
-                            thoi_gian_huy = CURRENT_TIMESTAMP
+                            thoi_gian_huy = CURRENT_TIMESTAMP,
+                            han_giu_cho   = NULL
                         WHERE ma_sv = $1 AND ma_lop = $2
                           AND trang_thai IN ('PENDING','CONFIRMED')
                         RETURNING ma_gd, ma_lop, hoc_ky, nam_hoc,

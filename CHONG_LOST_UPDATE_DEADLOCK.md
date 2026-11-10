@@ -93,7 +93,12 @@ không ghi đè mù quáng.
   ```sql
   UPDATE dang_ky_hoc_phan
   SET trang_thai = 'CONFIRMED', han_giu_cho = NULL
-  WHERE ma_gd = $1 AND trang_thai = 'PENDING'
+  WHERE ma_gd = $1
+    AND trang_thai = 'PENDING'
+    AND COALESCE(
+          han_giu_cho,
+          thoi_gian_dang_ky + ($2::numeric * INTERVAL '1 minute')
+        ) > CURRENT_TIMESTAMP
   RETURNING version;
   ```
 
@@ -102,7 +107,8 @@ không ghi đè mù quáng.
   ```sql
   UPDATE dang_ky_hoc_phan
   SET trang_thai = 'CANCELLED',
-      thoi_gian_huy = CURRENT_TIMESTAMP
+      thoi_gian_huy = CURRENT_TIMESTAMP,
+      han_giu_cho = NULL
   WHERE ma_sv = $1 AND ma_lop = $2
     AND trang_thai IN ('PENDING','CONFIRMED')
   RETURNING ma_gd, ma_lop, hoc_ky, nam_hoc,
@@ -110,7 +116,30 @@ không ghi đè mù quáng.
   ```
 
 Nếu transaction khác đã đổi trạng thái trước, `rowCount = 0` và thao tác hiện tại
-**bỏ qua thay vì ghi đè**. Nhờ đó gọi hủy lặp lại cũng không hoàn slot hai lần.
+**bỏ qua thay vì ghi đè**. Nhờ đó gọi hủy lặp lại cũng không hoàn slot hai lần,
+và hold đã hết hạn không thể bị xác nhận thành `CONFIRMED`.
+
+**c2) Compare-and-set cho hold quá hạn**
+
+Job `services/holdExpiry.js` và nhánh dọn hold trong transaction đăng ký dùng
+cùng điều kiện:
+
+```sql
+UPDATE dang_ky_hoc_phan
+SET trang_thai = 'CANCELLED',
+    thoi_gian_huy = CURRENT_TIMESTAMP,
+    han_giu_cho = NULL
+WHERE ma_gd = $1
+  AND trang_thai = 'PENDING'
+  AND COALESCE(
+        han_giu_cho,
+        thoi_gian_dang_ky + ($2::numeric * INTERVAL '1 minute')
+      ) <= CURRENT_TIMESTAMP
+RETURNING version;
+```
+
+Chỉ một transaction thắng; các transaction khác `rowCount = 0` nên không hoàn
+slot hai lần. Redis/cache chỉ được hoàn **sau khi COMMIT**.
 
 **d) Trigger suy ra sĩ số ngay tại DB**
 
@@ -207,8 +236,11 @@ kèm `Retry-After` khi phù hợp — thay vì treo hoặc trả 500 mơ hồ.
 |---|---|
 | `registration-service/migrations/002_concurrency_safety.sql` | Unique index `uq_dang_ky_active_sv_lop`, `chk_no_oversell`, trigger `trg_lop_slot_bounds` |
 | `registration-service/migrations/003_lost_update_deadlock.sql` | `version`/`updated_at`, `trg_lop_row_version`, `trg_dk_row_version`, `trg_lop_a_derive_slots` |
-| `registration-service/migrate.js` | Chạy lần lượt migration 002 và 003 cho từng Node |
+| `registration-service/migrations/004_hold_expiry.sql` | Backfill `han_giu_cho`, trigger `trg_dk_set_hold_expiry`, index hold quá hạn |
+| `registration-service/migrate.js` | Chạy lần lượt migration 002, 003 và 004 cho từng Node |
 | `registration-service/lib/concurrency.js` | `withTransactionRetry`, `isRetryableConflict`, `beginTransaction`, `lockStudentTx` |
+| `registration-service/lib/holdPolicy.js` | Dọn hold quá hạn trong transaction, CAS trạng thái |
+| `registration-service/services/holdExpiry.js` | Job nền tự hủy hold PENDING quá hạn |
 | `registration-service/controllers/registrationController.js` | Ghi tương đối, compare-and-set, thứ tự khóa, retry deadlock |
 | `auth-service/server.js` | Upsert Shared DB có điều kiện, chống ghi đè trạng thái |
 | `shared/lock.js` | Khóa phân tán `SET NX PX`, chờ ngắn, mở khóa bằng Lua |

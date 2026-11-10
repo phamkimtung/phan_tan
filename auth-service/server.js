@@ -832,26 +832,71 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
 
         if (req.timedOut) return;
 
+        const expiredLops = [];
         for (const { node, pending } of pendingByNode) {
             const maLops = pending.map(registration => registration.ma_lop);
-            await fetchNode(node, `${REG_PATH}/confirm-batch`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-ma-sv': maSv,
-                },
-                body: JSON.stringify({ ma_lop: maLops }),
-                signal: req.signal,
+            let result;
+            try {
+                result = await fetchNode(node, `${REG_PATH}/confirm-batch`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'x-user-ma-sv': maSv,
+                    },
+                    body: JSON.stringify({ ma_lop: maLops }),
+                    signal: req.signal,
+                });
+            } catch (err) {
+                // Node đã dọn hold hết hạn và không còn lớp nào xác nhận được.
+                // Không coi đây là lỗi hạ tầng; ghi nhận để báo cho người dùng.
+                if (err && err.code === 'HOLD_EXPIRED') {
+                    expiredLops.push(...maLops);
+                    continue;
+                }
+                throw err;
+            }
+
+            // Node chỉ trả về các lớp thực sự đã CONFIRMED. Không tin mù
+            // danh sách pending ban đầu vì một hold có thể vừa hết hạn.
+            const confirmedOnNode = new Set(
+                Array.isArray(result?.ma_lop) ? result.ma_lop : maLops
+            );
+            confirmed.push(...pending.filter(registration => confirmedOnNode.has(registration.ma_lop)));
+
+            if (Array.isArray(result?.ma_lop_het_han)) {
+                expiredLops.push(...result.ma_lop_het_han);
+            }
+        }
+
+        if (confirmed.length === 0) {
+            return res.status(409).json({
+                error: 'Không có học phần nào được xác nhận: tất cả đã hết hạn giữ chỗ hoặc không còn hiệu lực. Vui lòng đăng ký lại.',
+                code: 'HOLD_EXPIRED',
+                ma_lop_het_han: [...new Set(expiredLops)],
             });
-            confirmed.push(...pending);
         }
 
         await syncSharedRegistrations(maSv, confirmed, 'CONFIRMED');
+        // Chế độ sync/dual: đẩy luôn CANCELLED cho các hold vừa hết hạn để
+        // Shared DB read-model không giữ PENDING sai. Chế độ kafka đã có
+        // outbox COURSE_CANCELLED từ node.
+        if (expiredLops.length > 0) {
+            const expiredSet = new Set(expiredLops);
+            const expiredRegistrations = pendingByNode
+                .flatMap(item => item.pending)
+                .filter(registration => expiredSet.has(registration.ma_lop));
+            await syncSharedRegistrations(maSv, expiredRegistrations, 'CANCELLED');
+        }
+
         return res.json({
             ok: true,
             trang_thai: 'CONFIRMED',
             ma_lop: confirmed.map(registration => registration.ma_lop),
-            message: `Đã hoàn tất đăng ký ${confirmed.length} học phần.`,
+            ma_lop_het_han: [...new Set(expiredLops)],
+            message: `Đã hoàn tất đăng ký ${confirmed.length} học phần.`
+                + (expiredLops.length > 0
+                    ? ` ${new Set(expiredLops).size} học phần đã hết hạn giữ chỗ và bị hủy.`
+                    : ''),
         });
     } catch (err) {
         if (confirmed.length > 0) {

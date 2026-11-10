@@ -56,13 +56,17 @@ Luồng `POST /api/registration/register` tại node:
 
 1. Thử `tryReserve(ma_lop, maSv, null)` **trước khi** mở transaction.
    - `full` → trả `409 CLASS_FULL`;
-   - `already` → trả `409 ALREADY_HELD`;
+   - `already` → **không từ chối ngay**; có thể là vé cũ của hold đã hết hạn.
+     Transaction bên dưới sẽ kiểm tra DB rồi quyết định;
    - Redis lỗi/`unknown` → đi tiếp, không chặn.
 2. Lấy khóa Redis theo sinh viên `lock:student:{maSv}` (chờ tối đa
    `STUDENT_LOCK_WAIT_MS`, mặc định 750 ms).
 3. Mở transaction, đặt `lock_timeout` + `statement_timeout`, khóa advisory theo
-   `maSv`, đọc thông tin lớp.
+   `maSv`, **dọn hold PENDING quá hạn của SV** (hoàn slot + outbox
+   `COURSE_CANCELLED`), rồi đọc thông tin lớp.
 4. Nếu lúc đầu chưa giữ được vé, thử lại `tryReserve` với `si_so_con_lai` vừa đọc.
+   Nếu Redis vẫn báo `already` nhưng DB không còn đăng ký hiệu lực, hoàn vé tàn
+   dư rồi giữ lại một lần.
 5. Kiểm tra trùng lớp, trùng môn; chạy `UPDATE` có điều kiện:
 
    ```sql
@@ -79,7 +83,8 @@ Luồng `POST /api/registration/register` tại node:
    ```
 
    `rowCount = 0` → `409 CLASS_FULL` (hoặc lớp đã đóng).
-6. `INSERT dang_ky_hoc_phan` trạng thái `PENDING` + `INSERT outbox_event`
+6. `INSERT dang_ky_hoc_phan` trạng thái `PENDING` với
+   `han_giu_cho = CURRENT_TIMESTAMP + HOLD_TTL_MINUTES` + `INSERT outbox_event`
    `COURSE_HELD` trong **cùng transaction**, rồi `COMMIT`.
 7. Transaction lỗi → hoàn vé Redis (nếu đã giữ) và trả lỗi phù hợp.
    Riêng deadlock/serialization/lock timeout: **giữ nguyên vé** và retry toàn bộ
@@ -87,6 +92,13 @@ Luồng `POST /api/registration/register` tại node:
 
 Khi hủy thành công, node gọi `slots.release(ma_lop, maSv)` sau khi transaction
 `CANCELLED` đã commit.
+
+**Hold quá hạn:** job `registration-service/services/holdExpiry.js` quét mỗi
+`HOLD_EXPIRY_SWEEP_INTERVAL_MS` (mặc định 15 giây). Hold `PENDING` có
+`han_giu_cho <= now` bị CAS sang `CANCELLED`, hoàn slot DB bằng phép trừ tương
+đối, hoàn Redis sau commit và phát `COURSE_CANCELLED`. Nhờ vậy slot không bị
+giữ vô hạn khi sinh viên bỏ ngang. `my-classes` cũng lọc hold quá hạn nên UI
+không hiển thị hold đã chết.
 
 ### Lớp 3 — Gateway: chặn sớm, rate limit, admission, định tuyến nhẹ
 
@@ -116,7 +128,7 @@ Khi hủy thành công, node gọi `slots.release(ma_lop, maSv)` sau khi transac
 |---|---|
 | `cache:classes:{NODE}` | Danh sách lớp đang mở của node |
 | `cache:class:{NODE}:{ma_lop}` | Một lớp |
-| `cache:my:{NODE}:{maSv}` | Lớp `PENDING/CONFIRMED` của sinh viên |
+| `cache:my:{NODE}:{maSv}` | Lớp `PENDING` còn hạn + `CONFIRMED` của sinh viên |
 
 - TTL mặc định `READ_CACHE_TTL_SEC=2` giây để sĩ số hiển thị không quá cũ.
 - Có **single-flight** trong từng process: cache miss đồng thời chỉ chạy **một**
@@ -137,6 +149,9 @@ Khi hủy thành công, node gọi `slots.release(ma_lop, maSv)` sau khi transac
   `si_so_da_dang_ky > si_so_toi_da`, hoặc sĩ số âm (`23514`).
 - **Trigger `trg_lop_a_derive_slots`** (migration 003) luôn tính lại
   `si_so_con_lai = si_so_toi_da - si_so_da_dang_ky` trước khi kiểm tra biên.
+- **Hạn giữ chỗ** `dang_ky_hoc_phan.han_giu_cho` (migration 004): PENDING quá hạn
+  bị CAS sang `CANCELLED`; trigger `trg_dk_set_hold_expiry` tự gán hạn mặc định
+  nếu một writer cũ insert PENDING thiếu `han_giu_cho`.
 - **Timeout transaction**: `DB_LOCK_TIMEOUT_MS=3000`,
   `DB_STATEMENT_TIMEOUT_MS=8000`; pool có `connectionTimeoutMillis`,
   `statement_timeout`, `query_timeout` riêng.
@@ -172,6 +187,8 @@ ghi đồng thời. Vì vậy **không dùng công thức "4 service × 10 = 40"
 | `registration-service/lib/slotCounter.js` | Lua giữ/hoàn slot nguyên tử |
 | `registration-service/lib/concurrency.js` | Khóa theo SV, timeout transaction, retry deadlock |
 | `registration-service/lib/classCache.js` | Cache đọc + single-flight |
+| `registration-service/lib/holdPolicy.js` | Dọn hold quá hạn + hoàn slot trong transaction |
+| `registration-service/services/holdExpiry.js` | Job tự hủy hold `PENDING` quá hạn |
 | `registration-service/services/slotReconciler.js` | Đối soát `slot:avail` với `si_so_con_lai` |
 | `registration-service/controllers/registrationController.js` | Luồng đăng ký/hủy/xác nhận |
 | `registration-service/routes/registrationRoutes.js` | Thêm `GET /classes/:ma_lop`, bọc `asyncHandler` |
@@ -207,6 +224,9 @@ ghi đồng thời. Vì vậy **không dùng công thức "4 service × 10 = 40"
    ```powershell
    npm run migrate:reg
    ```
+
+   `migrate:reg` áp dụng 002, 003 và 004. Migration 004 backfill `han_giu_cho`
+   cho các PENDING cũ và thêm trigger/index phục vụ job hủy hold quá hạn.
 
    Script sẽ dừng và liệt kê nếu phát hiện đăng ký trùng đang còn hiệu lực. Khi đó:
 

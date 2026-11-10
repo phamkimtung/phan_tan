@@ -72,7 +72,7 @@ Ba event type thật được ghi trong `registrationController.js`:
 |---|---|---|
 | Giữ chỗ thành công | `COURSE_HELD` | `PENDING` |
 | Xác nhận hàng loạt | `COURSE_REGISTERED` | `CONFIRMED` |
-| Huỷ đăng ký | `COURSE_CANCELLED` | `CANCELLED` |
+| Huỷ đăng ký **hoặc hold quá hạn** | `COURSE_CANCELLED` | `CANCELLED` |
 
 ## 3. Event schema
 
@@ -99,9 +99,14 @@ Ví dụ:
   "trang_thai": "PENDING",
   "thoi_gian_dang_ky": "2026-11-10T09:00:00.000Z",
   "thoi_gian_huy": null,
+  "han_giu_cho": "2026-11-10T09:05:00.000Z",
   "node": "CNTT"
 }
 ```
+
+`han_giu_cho` chỉ có ở event `COURSE_HELD` (hạn xác nhận). Event
+`COURSE_CANCELLED` do job hủy hold quá hạn phát ra có cùng schema với hủy thủ
+công; consumer chỉ cần `trang_thai = CANCELLED` và `thoi_gian_huy`.
 
 | Trường | Nguồn |
 |---|---|
@@ -111,7 +116,7 @@ Ví dụ:
 | `aggregate_id` | `outbox_event.aggregate_id` (`ma_gd`) |
 | `source_node` | `NODE_NAME` của process publisher |
 | `occurred_at` | `outbox_event.created_at` dạng ISO |
-| `ma_gd`, `ma_sv`, `ma_lop`, `ma_mon`, `ma_khoa`, `hoc_ky`, `nam_hoc`, `trang_thai`, `thoi_gian_dang_ky`, `thoi_gian_huy`, `node` | payload JSONB |
+| `ma_gd`, `ma_sv`, `ma_lop`, `ma_mon`, `ma_khoa`, `hoc_ky`, `nam_hoc`, `trang_thai`, `thoi_gian_dang_ky`, `thoi_gian_huy`, `han_giu_cho`, `node` | payload JSONB |
 
 Kafka message dùng **key = `ma_sv`** (fallback `aggregate_id`), để mọi event của cùng
 một sinh viên trên cùng topic đi vào cùng partition và giữ thứ tự.
@@ -324,6 +329,12 @@ SELECT * FROM processed_event ORDER BY processed_at DESC LIMIT 20;
 ```
 
 Độ trễ đồng bộ mặc định khoảng `OUTBOX_POLL_INTERVAL_MS` (2 giây) cộng thời gian consumer.
+
+Khi hold `PENDING` quá `HOLD_TTL_MINUTES`, job `holdExpiry` của Node ghi outbox
+`COURSE_CANCELLED` trong cùng transaction hủy hold. Vì vậy Shared DB read-model
+cũng chuyển sang `CANCELLED` (không còn `PENDING` treo) miễn là Kafka được cấu
+hình và publisher/consumer hoạt động. Nếu Kafka chưa cấu hình, event nằm
+`PENDING` trong outbox; dữ liệu Node DB vẫn là nguồn sự thật và không mất.
 
 Kiểm tra nhanh bằng code:
 

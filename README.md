@@ -71,13 +71,14 @@ lucky-wizard/
 ├── registration-service/                 # 3 tiến trình node (3001, 3002, 3003)
 │   ├── config/{db,kafka}.js
 │   ├── controllers/registrationController.js
-│   ├── lib/{classCache,concurrency,slotCounter}.js
+│   ├── lib/{classCache,concurrency,holdPolicy,outboxPayload,slotCounter}.js
 │   ├── middlewares/authHeader.js
 │   ├── migrations/002_concurrency_safety.sql
 │   ├── migrations/003_lost_update_deadlock.sql
+│   ├── migrations/004_hold_expiry.sql
 │   ├── routes/registrationRoutes.js
-│   ├── services/{outboxPublisher,slotReconciler}.js
-│   ├── tests/concurrency.test.js
+│   ├── services/{holdExpiry,outboxPublisher,slotReconciler}.js
+│   ├── tests/{concurrency,lock}.test.js
 │   ├── init-db.js                        # Nạp dữ liệu mẫu theo NODE_NAME
 │   ├── migrate.js                        # Chạy migration cho Node DB
 │   └── server.js
@@ -162,6 +163,7 @@ Các nhóm biến quan trọng (xem đầy đủ trong `.env.example`):
 | Database | `SHARED_DB_URL`, `NODE_CNTT_URL`, `NODE_KT_URL`, `NODE_CK_URL` | 4 connection string Neon |
 | Redis | `UPSTASH_REDIS_URL`, `REDIS_ENABLED`, `REDIS_CMD_TIMEOUT_MS` | Redis lỗi → fail-open về DB |
 | Slot/cache | `SLOT_COUNTER_TTL_SEC`, `SLOT_RECONCILE_INTERVAL_MS`, `READ_CACHE_TTL_SEC`, `CLASS_META_TTL_SEC` | TTL bộ đếm 6 giờ; cache đọc 2 giây |
+| Giữ chỗ | `HOLD_TTL_MINUTES`, `HOLD_EXPIRY_ENABLED`, `HOLD_EXPIRY_SWEEP_INTERVAL_MS`, `HOLD_EXPIRY_BATCH_SIZE` | PENDING tự hủy sau 5 phút; quét mỗi 15 giây |
 | Khóa | `STUDENT_LOCK_TTL_MS`, `STUDENT_LOCK_WAIT_MS`, `GATEWAY_LOCK_TTL_MS`, `GATEWAY_LOCK_WAIT_MS`, `LOCK_RETRY_MS` | Khóa Node và khóa Gateway |
 | Node/Gateway | `NODE_READ_TIMEOUT_MS`, `NODE_WRITE_TIMEOUT_MS`, `EVALUATE_TIMEOUT_MS`, `PREREQUISITE_TIMEOUT_MS`, `GATEWAY_REQUEST_TIMEOUT_MS` | Timeout từng bước |
 | Circuit breaker | `NODE_BREAKER_FAILURES`, `NODE_BREAKER_OPEN_MS`, `NODE_BREAKER_HALF_OPEN_MAX` | Mở mạch sau 5 lỗi, thử lại sau 10 giây |
@@ -209,8 +211,10 @@ npm run migrate:shared
 npm run migrate:reg
 ```
 
-`migrate:reg` chạy lần lượt migration `002_concurrency_safety.sql` và
-`003_lost_update_deadlock.sql` trên cả 3 Node. Cả hai đều idempotent.
+`migrate:reg` chạy lần lượt migration `002_concurrency_safety.sql`,
+`003_lost_update_deadlock.sql` và `004_hold_expiry.sql` trên cả 3 Node. Cả ba
+đều idempotent. Migration 004 backfill `han_giu_cho` cho PENDING cũ và thêm
+trigger/index phục vụ job tự hủy giữ chỗ quá hạn.
 
 Nếu migration báo có đăng ký trùng đang còn hiệu lực:
 
@@ -313,7 +317,7 @@ Chỉ dùng cho môi trường phát triển.
 | `npm run seed` | Nạp dữ liệu nền Shared DB |
 | `npm run init:reg-db` | Nạp dữ liệu mẫu 3 Node DB |
 | `npm run migrate:shared` | Migration read-model + `processed_event` trên Shared DB |
-| `npm run migrate:reg` | Migration 002 + 003 trên 3 Node DB |
+| `npm run migrate:reg` | Migration 002 + 003 + 004 trên 3 Node DB |
 | `npm run kafka:topics` | Tạo topic `node-*-events` |
 | `npm run audit:slots` | Audit trùng/oversell/lệch sĩ số (chỉ đọc) |
 | `npm run audit:concurrency` | Audit cột `version`, trigger, cặp cột sĩ số (chỉ đọc) |
@@ -356,9 +360,9 @@ session, trừ khi ghi chú khác.
 | `GET` | `/api/registration/courses` | Môn học; hỗ trợ `?ma_khoa=CNTT` |
 | `GET` | `/api/registration/classes` | Lớp đang mở, gộp từ 3 Node; node lỗi → `X-Degraded-Nodes` |
 | `GET` | `/api/registration/prerequisites` | Trạng thái đủ/thiếu tiên quyết của các môn đang mở |
-| `GET` | `/api/registration/my-classes` | Lớp đang giữ chỗ / đã xác nhận |
-| `POST` | `/api/registration/register` | Giữ chỗ; body `{ "ma_lop": "..." }` (chấp nhận cả `ma_lhp`) |
-| `POST` | `/api/registration/confirm-all` | Xác nhận tất cả lớp `PENDING` |
+| `GET` | `/api/registration/my-classes` | Lớp đang giữ chỗ còn hạn / đã xác nhận |
+| `POST` | `/api/registration/register` | Giữ chỗ 5 phút; body `{ "ma_lop": "..." }` (chấp nhận cả `ma_lhp`) |
+| `POST` | `/api/registration/confirm-all` | Xác nhận các lớp `PENDING` còn hạn; hold quá hạn bị hủy, không hồi sinh |
 | `POST` | `/api/registration/cancel` | Hủy lớp; body `{ "ma_lop": "..." }` |
 | `GET` | `/api/health` | Readiness: DB, 3 Node, Evaluate, Redis, breaker |
 | `GET` | `/api/health/live` | Liveness Gateway, không phụ thuộc dependency |
@@ -383,9 +387,9 @@ xác thực người dùng.
 | `GET` | `/health/live` | Liveness của process Node |
 | `GET` | `/api/registration/classes` | Lớp đang mở của Node |
 | `GET` | `/api/registration/classes/:ma_lop` | Đúng một lớp (định tuyến nhanh) |
-| `GET` | `/api/registration/my-classes` | Lớp `PENDING/CONFIRMED` của sinh viên |
-| `POST` | `/api/registration/register` | Giữ chỗ; body `{ "ma_lop": "..." }` |
-| `POST` | `/api/registration/confirm-batch` | Xác nhận; body `{ "ma_lop": ["..."] }` |
+| `GET` | `/api/registration/my-classes` | Lớp `PENDING` còn hạn + `CONFIRMED` của sinh viên |
+| `POST` | `/api/registration/register` | Giữ chỗ có hạn; body `{ "ma_lop": "..." }` |
+| `POST` | `/api/registration/confirm-batch` | Xác nhận hold còn hạn; body `{ "ma_lop": ["..."] }` |
 | `POST` | `/api/registration/cancel` | Hủy; body `{ "ma_lop": "..." }` |
 
 ### 9.5. Evaluate Service (3004)
@@ -423,14 +427,23 @@ xác thực người dùng.
 5. Gateway gọi Node sở hữu lớp. Node giữ slot bằng Lua Redis (nếu có), rồi mở
    transaction PostgreSQL:
    - `pg_advisory_xact_lock` theo mã SV;
+   - dọn các hold `PENDING` đã quá hạn của chính SV (hoàn slot + outbox
+     `COURSE_CANCELLED`) trước khi kiểm tra trùng;
    - `UPDATE lop_hoc_phan ... WHERE si_so_con_lai > 0 AND si_so_da_dang_ky < si_so_toi_da`;
-   - `INSERT dang_ky_hoc_phan` trạng thái `PENDING`;
+   - `INSERT dang_ky_hoc_phan` trạng thái `PENDING` với
+     `han_giu_cho = CURRENT_TIMESTAMP + HOLD_TTL_MINUTES`;
    - `INSERT outbox_event` `COURSE_HELD`;
    - `COMMIT`.
 6. Outbox Publisher đẩy event lên Kafka; Sync Service ghi read-model Shared DB.
-7. `confirm-all` kiểm tra lại tiên quyết cho toàn bộ lớp `PENDING`, gọi
-   `confirm-batch` trên từng Node và phát `COURSE_REGISTERED`.
-8. `cancel` dùng compare-and-set trạng thái, hoàn slot đúng một lần và phát
+7. Job `holdExpiry` của mỗi Node quét định kỳ (mặc định 15 giây). Hold `PENDING`
+   quá `han_giu_cho` bị compare-and-set sang `CANCELLED`, hoàn slot DB + Redis,
+   xóa cache và phát `COURSE_CANCELLED`. `my-classes` cũng lọc bỏ hold quá hạn
+   nên UI không hiển thị hold đã chết.
+8. `confirm-all` kiểm tra lại tiên quyết cho toàn bộ lớp `PENDING`, gọi
+   `confirm-batch` trên từng Node. Node chỉ chuyển `PENDING → CONFIRMED` khi
+   `han_giu_cho` vẫn còn hiệu lực; hold quá hạn bị hủy và trả
+   `409 HOLD_EXPIRED` (hoặc xác nhận một phần kèm `ma_lop_het_han`).
+9. `cancel` dùng compare-and-set trạng thái, hoàn slot đúng một lần và phát
    `COURSE_CANCELLED`.
 
 **Không có giới hạn tổng tín chỉ (ví dụ 18 tín chỉ) trong code hiện tại.**
@@ -478,6 +491,7 @@ curl http://localhost:3005/health
 | `403` khi đăng ký | Tài khoản không phải sinh viên | Dùng tài khoản `SINH_VIEN` |
 | `409 CLASS_FULL` | Lớp hết chỗ (Redis hoặc DB) | Chọn lớp khác |
 | `409 ALREADY_HELD` | Đã giữ chỗ lớp này | Xác nhận hoặc hủy lớp cũ |
+| `409 HOLD_EXPIRED` | Hold quá 5 phút chưa xác nhận nên đã bị hủy | Đăng ký lại lớp nếu còn chỗ |
 | `400 PREREQUISITE_NOT_MET` | Chưa đạt điều kiện tiên quyết | Học/đạt môn tiên quyết hoặc đăng ký song hành đúng kỳ |
 | `429 RATE_LIMITED` | Thao tác quá nhanh | Chờ vài giây |
 | `429 ACCOUNT_BUSY` | Tab/trình duyệt khác đang ghi cùng tài khoản | Chờ hoặc đóng tab kia |

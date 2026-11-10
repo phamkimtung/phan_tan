@@ -50,6 +50,7 @@ async function main() {
     const migrationFiles = [
         '002_concurrency_safety.sql',
         '003_lost_update_deadlock.sql',
+        '004_hold_expiry.sql',
     ];
 
     for (const file of migrationFiles) {

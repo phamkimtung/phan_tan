@@ -77,6 +77,18 @@ document.addEventListener('DOMContentLoaded', async () => {
         return c.phong_hoc || '—';
     }
 
+    // Hiển thị thời gian còn lại của hold PENDING. Node trả `giay_con_lai`
+    // đã tính sẵn theo đồng hồ DB nên không lệch múi giờ trình duyệt.
+    function formatHoldRemaining(c) {
+        if (!c || c.trang_thai !== 'PENDING') return '';
+        const seconds = Number(c.giay_con_lai);
+        if (!Number.isFinite(seconds)) return '';
+        const safe = Math.max(0, Math.floor(seconds));
+        const minutes = Math.floor(safe / 60);
+        const rest = safe % 60;
+        return ` · còn ${minutes}:${String(rest).padStart(2, '0')}`;
+    }
+
     try {
         const res = await fetch('/api/me');
         if (!res.ok) {
@@ -371,6 +383,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         let activeDepartment = 'ALL';
         let registeredClassSet = new Set();
         let lastDegradedNodes = '';
+        let holdRefreshTimer = null;
         // Kết quả kiểm tra tiên quyết theo mã môn: { eligible, error, requirements }.
         let prerequisiteBySubject = new Map();
 
@@ -391,6 +404,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         const actionLockName = `registration:${maSv || 'anonymous'}`;
         const notifyOtherTabs = (maLop) => {
             if (tabSync) tabSync.broadcast('registration-changed', { maLop });
+        };
+
+        // Khi còn hold PENDING, tự làm mới định kỳ để hàng "Đang giữ chỗ"
+        // biến mất đúng lúc hết hạn (server đã lọc hold quá hạn).
+        const ensureHoldRefresh = (hasPending) => {
+            if (hasPending && !holdRefreshTimer) {
+                holdRefreshTimer = setInterval(() => {
+                    if (!document.hidden) loadRegistrationData();
+                }, 15000);
+            } else if (!hasPending && holdRefreshTimer) {
+                clearInterval(holdRefreshTimer);
+                holdRefreshTimer = null;
+            }
         };
 
         if (tabSync) {
@@ -652,6 +678,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                         renderSchedule(confirmedClasses);
                         const pendingCount = myClasses.filter(c => c.trang_thai === 'PENDING').length;
                         if (btnConfirmAll) btnConfirmAll.disabled = pendingCount === 0;
+                        ensureHoldRefresh(pendingCount > 0);
 
                         if (registeredCountBadge) {
                             registeredCountBadge.textContent = `${myClasses.length} lớp`;
@@ -675,7 +702,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                                         <td>${f.gv(c)}</td>
                                         ${canEditRegistrations
                                             ? `<td><span class="badge ${c.trang_thai === 'PENDING' ? 'badge-locked' : 'badge-active'}">
-                                                    ${c.trang_thai === 'PENDING' ? 'Đang giữ chỗ' : 'Đã đăng ký'}
+                                                    ${c.trang_thai === 'PENDING'
+                                                        ? `Đang giữ chỗ${formatHoldRemaining(c)}`
+                                                        : 'Đã đăng ký'}
                                                 </span></td>
                                                <td><button class="btn btn-danger btn-cancel-reg" data-malop="${f.maLop(c)}">Hủy lớp</button></td>`
                                             : ''}
