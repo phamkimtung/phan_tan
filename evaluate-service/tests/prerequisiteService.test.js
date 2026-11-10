@@ -2,8 +2,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
     checkPrerequisites,
+    checkPrerequisitesBatch,
+    describeRequirement,
     findUnmetPrerequisites,
     formatPrerequisiteError,
+    isRequirementMet,
 } = require('../services/prerequisiteService');
 const {
     getGradeStudents,
@@ -84,8 +87,141 @@ test('checks prerequisites through the shared database', async () => {
     }), { eligible: true, error: null });
 });
 
-test('rejects invalid prerequisite requests and invalid grades', async () => {
+test('checks many subjects in one batch and reflects concurrent registration', async () => {
+    let queryCalls = 0;
+    const sharedPool = {
+        query: async () => {
+            queryCalls += 1;
+            return {
+                rows: [
+                    {
+                        ma_mon: 'CNTT201',
+                        ma_mon_tien_quyet: 'CNTT101',
+                        ten_mon: 'Lập trình căn bản',
+                        loai: 'TIEN_QUYET',
+                        diem_toi_thieu: '5.0',
+                        diem_so: '6.0',
+                        diem_cao_nhat: '6.0',
+                        trang_thai: 'DAT',
+                    },
+                    {
+                        ma_mon: 'CNTT201',
+                        ma_mon_tien_quyet: 'KT101',
+                        ten_mon: 'Nguyên lý kế toán',
+                        loai: 'SONG_HANH',
+                        diem_toi_thieu: '4.0',
+                        diem_so: null,
+                        diem_cao_nhat: null,
+                        trang_thai: null,
+                    },
+                    {
+                        ma_mon: 'KT101',
+                        ma_mon_tien_quyet: 'CNTT101',
+                        ten_mon: 'Lập trình căn bản',
+                        loai: 'SONG_HANH',
+                        diem_toi_thieu: '4.0',
+                        diem_so: null,
+                        diem_cao_nhat: null,
+                        trang_thai: null,
+                    },
+                ],
+            };
+        },
+    };
+
+    // Cố tình lặp CNTT201 để chắc chắn batch khử trùng theo mã môn.
+    const targets = [
+        { ma_mon: 'CNTT201', hoc_ky: 'HK1', nam_hoc: '2026-2027' },
+        { ma_mon: 'KT101', hoc_ky: 'HK1', nam_hoc: '2026-2027' },
+        { ma_mon: 'CNTT102', hoc_ky: 'HK1', nam_hoc: '2026-2027' },
+        { ma_mon: 'CNTT201', hoc_ky: 'HK1', nam_hoc: '2026-2027' },
+    ];
+
+    const withoutConcurrent = await checkPrerequisitesBatch(sharedPool, {
+        ma_sv: 'SV001',
+        targets,
+        active_registrations: [],
+    });
+
+    assert.equal(queryCalls, 1, 'chỉ một query cho toàn bộ môn');
+    assert.equal(withoutConcurrent.results.CNTT201.eligible, false);
+    assert.match(withoutConcurrent.results.CNTT201.error, /Nguyên lý kế toán/);
+    assert.equal(withoutConcurrent.results.KT101.eligible, false);
+    assert.deepEqual(withoutConcurrent.results.CNTT102, {
+        eligible: true,
+        error: null,
+        requirements: [],
+    });
+    assert.equal(withoutConcurrent.results.CNTT201.requirements.length, 2);
+
+    const withConcurrent = await checkPrerequisitesBatch(sharedPool, {
+        ma_sv: 'SV001',
+        targets,
+        active_registrations: [{
+            ma_mon: 'KT101',
+            hoc_ky: 'HK1',
+            nam_hoc: '2026-2027',
+            trang_thai: 'PENDING',
+        }],
+    });
+
+    assert.equal(withConcurrent.results.CNTT201.eligible, true);
+    assert.equal(withConcurrent.results.KT101.eligible, false);
+    assert.equal(
+        withConcurrent.results.CNTT201.requirements.find(row => row.ma_mon === 'KT101').dat,
+        true,
+    );
+});
+
+test('rejects invalid batch requests and returns empty results for no targets', async () => {
+    const pool = { query: async () => ({ rows: [] }) };
+
     await assert.rejects(
+        checkPrerequisitesBatch(pool, { targets: [] }),
+        { status: 400 },
+    );
+    await assert.rejects(
+        checkPrerequisitesBatch(pool, { ma_sv: 'SV001', targets: [{ hoc_ky: 'HK1' }] }),
+        { status: 400 },
+    );
+    await assert.rejects(
+        checkPrerequisitesBatch(pool, {
+            ma_sv: 'SV001',
+            targets: Array.from({ length: 101 }, (_, index) => ({ ma_mon: `M${index}` })),
+        }),
+        { status: 400 },
+    );
+    assert.deepEqual(
+        await checkPrerequisitesBatch(pool, { ma_sv: 'SV001', targets: [] }),
+        { results: {} },
+    );
+});
+
+test('describeRequirement exposes score details for the UI', () => {
+    const requirement = {
+        ma_mon_tien_quyet: 'CNTT101',
+        ten_mon: 'Lập trình căn bản',
+        loai: 'TIEN_QUYET',
+        diem_toi_thieu: '4.0',
+        diem_so: null,
+        diem_cao_nhat: '3.5',
+        trang_thai: null,
+    };
+
+    assert.deepEqual(describeRequirement(requirement, [], target), {
+        ma_mon: 'CNTT101',
+        ten_mon: 'Lập trình căn bản',
+        loai: 'TIEN_QUYET',
+        diem_toi_thieu: 4,
+        diem_so: null,
+        diem_cao_nhat: 3.5,
+        trang_thai: null,
+        dat: false,
+    });
+    assert.equal(isRequirementMet({ ...requirement, diem_so: '8.0', trang_thai: 'DAT' }, [], target), true);
+});
+
+test('rejects invalid prerequisite requests and invalid grades', async () => {    await assert.rejects(
         checkPrerequisites({ query: async () => ({ rows: [] }) }, {}),
         { status: 400 }
     );

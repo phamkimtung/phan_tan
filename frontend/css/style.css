@@ -276,6 +276,18 @@ input:focus, select:focus {
     color: #3730a3;
 }
 
+.prerequisite-none {
+    color: var(--text-muted);
+}
+
+.prerequisite-reason {
+    margin-top: 4px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: #991b1b;
+    max-width: 220px;
+}
+
 table {
     width: 100%;
     border-collapse: collapse;

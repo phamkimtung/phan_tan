@@ -27,6 +27,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const f = {
         maLop: c => c.ma_lop ?? c.ma_lhp ?? '?',
+        maMon: c => c.ma_mon ?? null,
         tenMon: c => c.ten_mon ?? c.ten_lhp ?? c.ma_mon ?? '—',
         soTC: c => c.so_tin_chi ?? 3,
         maKhoa: c => c.ma_khoa ?? '—',
@@ -369,6 +370,20 @@ document.addEventListener('DOMContentLoaded', async () => {
         let availableClasses = [];
         let activeDepartment = 'ALL';
         let registeredClassSet = new Set();
+        let lastDegradedNodes = '';
+        // Kết quả kiểm tra tiên quyết theo mã môn: { eligible, error, requirements }.
+        let prerequisiteBySubject = new Map();
+
+        // Node khoa đang sập/không phản hồi: Gateway trả dữ liệu từ các node
+        // còn lại kèm header X-Degraded-Nodes. Chỉ báo một lần mỗi khi danh
+        // sách node lỗi thay đổi để không spam người dùng.
+        const degradedNodes = new Set();
+        const collectDegraded = (response) => {
+            const raw = response?.headers?.get('X-Degraded-Nodes');
+            if (!raw) return;
+            raw.split(',').map(item => item.trim()).filter(Boolean)
+                .forEach(node => degradedNodes.add(node));
+        };
 
         // Khóa thao tác giữa các tab của cùng tài khoản. Server vẫn là chốt
         // chặn cuối, nhưng khóa này tránh việc 2 tab cùng gửi request và
@@ -514,6 +529,55 @@ document.addEventListener('DOMContentLoaded', async () => {
             `).join('');
         }
 
+        function escapeText(value) {
+            return String(value ?? '').replace(/[&<>"']/g, character => ({
+                '&': '&amp;',
+                '<': '&lt;',
+                '>': '&gt;',
+                '"': '&quot;',
+                "'": '&#39;',
+            })[character]);
+        }
+
+        function prerequisiteFor(c) {
+            const maMon = f.maMon(c);
+            return maMon ? prerequisiteBySubject.get(maMon) || null : null;
+        }
+
+        function describePrerequisiteRequirement(requirement) {
+            const label = requirement.ma_mon || 'môn tiên quyết';
+            if (requirement.loai === 'SONG_HANH') {
+                return `${label} (học song hành cùng kỳ)`;
+            }
+            const score = requirement.diem_so ?? requirement.diem_cao_nhat;
+            const scoreText = score == null
+                ? 'chưa có điểm'
+                : `hiện ${Number(score).toFixed(1)}`;
+            return `${label} cần >= ${Number(requirement.diem_toi_thieu).toFixed(1)} (${scoreText})`;
+        }
+
+        // Hiển thị trạng thái tiên quyết của môn. Server vẫn kiểm tra lại khi
+        // bấm đăng ký; đây chỉ là lớp giao diện để tránh thao tác chắc chắn lỗi.
+        function renderPrerequisiteCell(c) {
+            const prerequisite = prerequisiteFor(c);
+            if (!prerequisite) return '<span class="prerequisite-none">—</span>';
+
+            const requirements = Array.isArray(prerequisite.requirements)
+                ? prerequisite.requirements
+                : [];
+            if (prerequisite.eligible) {
+                const detail = requirements.map(describePrerequisiteRequirement).join('; ');
+                return `<span class="badge badge-active" title="${escapeText(detail)}">Đủ ĐK</span>`;
+            }
+
+            const unmet = requirements.filter(requirement => !requirement.dat);
+            const reason = (unmet.length ? unmet : requirements)
+                .map(describePrerequisiteRequirement)
+                .join('; ');
+            return `<span class="badge badge-locked" title="${escapeText(reason)}">Thiếu ĐK</span>`
+                + `<div class="prerequisite-reason">${escapeText(reason)}</div>`;
+        }
+
         function renderOpenClasses(registeredSet) {
             if (!openClassesTbody) return;
             const classes = activeDepartment === 'ALL'
@@ -521,7 +585,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 : availableClasses.filter(c => f.maKhoa(c) === activeDepartment);
             if (classes.length === 0) {
                 openClassesTbody.innerHTML =
-                    `<tr><td colspan="8" class="empty-cell">Khoa này hiện không có lớp học phần đang mở.</td></tr>`;
+                    `<tr><td colspan="9" class="empty-cell">Khoa này hiện không có lớp học phần đang mở.</td></tr>`;
                 return;
             }
 
@@ -529,6 +593,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 const maLop = f.maLop(c);
                 const isRegistered = registeredSet.has(maLop);
                 const isFull = f.siSoDa(c) >= f.siSoToiDa(c) && f.siSoToiDa(c) > 0;
+                const prerequisite = prerequisiteFor(c);
+                const isBlockedByPrerequisite = Boolean(prerequisite && !prerequisite.eligible);
+                const isDisabled = isFull || isBlockedByPrerequisite;
                 return `
                     <tr>
                         <td><b>${maLop}</b></td>
@@ -538,11 +605,12 @@ document.addEventListener('DOMContentLoaded', async () => {
                         <td>${formatPhongHoc(c)}</td>
                         <td>${f.gv(c)}</td>
                         <td><span class="badge ${isFull ? 'badge-locked' : 'badge-active'}">${f.siSoDa(c)}/${f.siSoToiDa(c)}</span></td>
+                        <td>${renderPrerequisiteCell(c)}</td>
                         <td>
                             ${isRegistered
                         ? '<span class="registered-label">✓ Đã đăng ký</span>'
-                        : `<button class="btn btn-primary btn-register-class" data-malop="${maLop}" ${isFull ? 'disabled' : ''}>
-                                ${isFull ? 'Hết chỗ' : 'Đăng ký'}
+                        : `<button class="btn btn-primary btn-register-class" data-malop="${maLop}" ${isDisabled ? 'disabled' : ''}>
+                                ${isBlockedByPrerequisite ? 'Thiếu ĐK' : isFull ? 'Hết chỗ' : 'Đăng ký'}
                             </button>`}
                         </td>
                     </tr>
@@ -576,6 +644,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 if (myClassesTbody || editableClassesTbody || openClassesTbody) {
                     const myRes = await fetch('/api/registration/my-classes');
+                    collectDegraded(myRes);
                     if (myRes.ok) {
                         const myClasses = await myRes.json();
                         registeredClassSet = new Set(myClasses.map(f.maLop));
@@ -618,12 +687,42 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 if (openClassesTbody) {
                     const openRes = await fetch('/api/registration/classes');
+                    collectDegraded(openRes);
+
+                    // Tải trạng thái tiên quyết (best-effort). Nếu không tải
+                    // được, UI không khoá nút — server vẫn là chốt chặn cuối
+                    // và sẽ từ chối nếu sinh viên chưa đủ điều kiện.
+                    try {
+                        const prereqRes = await fetch('/api/registration/prerequisites');
+                        if (prereqRes.ok) {
+                            const prereqData = await prereqRes.json();
+                            prerequisiteBySubject = new Map(
+                                Object.entries(prereqData.subjects || {})
+                            );
+                        } else {
+                            prerequisiteBySubject = new Map();
+                        }
+                    } catch {
+                        prerequisiteBySubject = new Map();
+                    }
+
                     if (openRes.ok) {
                         availableClasses = await openRes.json();
                         renderDepartmentTabs();
                         renderOpenClasses(registeredClassSet);
                     }
                 }
+
+                const degradedSignature = Array.from(degradedNodes).sort().join(',');
+                if (degradedSignature && degradedSignature !== lastDegradedNodes) {
+                    showAlert(
+                        `Node ${degradedSignature} đang tạm không phản hồi — dữ liệu có thể chưa đầy đủ. `
+                        + 'Các node còn lại vẫn hoạt động bình thường.',
+                        true,
+                    );
+                }
+                lastDegradedNodes = degradedSignature;
+                degradedNodes.clear();
             } catch (err) {
                 console.error('[Registration UI Error]', err);
                 showAlert('Không thể tải dữ liệu đăng ký. Vui lòng thử tải lại.', true);

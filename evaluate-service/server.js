@@ -6,7 +6,10 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const express = require('express');
 const { pools } = require('./config/db');
-const { checkPrerequisites } = require('./services/prerequisiteService');
+const {
+    checkPrerequisites,
+    checkPrerequisitesBatch,
+} = require('./services/prerequisiteService');
 const {
     getGradeStudents,
     getGradeRoster,
@@ -111,6 +114,16 @@ app.post('/api/evaluate/prerequisites/check', async (req, res) => {
         res.json(await checkPrerequisites(pools.shared, req.body || {}));
     } catch (err) {
         sendServiceError(res, err, 'POST /api/evaluate/prerequisites/check');
+    }
+});
+
+// Kiểm tra hàng loạt cho UI: một query duy nhất cho tất cả môn đang mở,
+// trả về đủ/thiếu điều kiện + lý do để hiển thị trước khi sinh viên bấm.
+app.post('/api/evaluate/prerequisites/check-batch', async (req, res) => {
+    try {
+        res.json(await checkPrerequisitesBatch(pools.shared, req.body || {}));
+    } catch (err) {
+        sendServiceError(res, err, 'POST /api/evaluate/prerequisites/check-batch');
     }
 });
 

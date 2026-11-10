@@ -284,13 +284,19 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 | `npm run migrate:reg` | Áp dụng migration chống oversell + chống Lost Update/Deadlock cho cả 3 node |
 | `npm run audit:slots` | Audit dữ liệu trùng/oversell/lệch sĩ số (chỉ đọc) |
 | `npm run audit:concurrency` | Audit cột `version`, trigger và tính nhất quán sĩ số (chỉ đọc) |
+| `npm run audit:prereq` | Audit điều kiện tiên quyết và kết quả học tập thật trên Neon (chỉ đọc) |
 | `npm run verify:slot` | Kiểm chứng bộ đếm slot Redis bằng request đồng thời |
 | `npm run verify:locks` | Kiểm chứng Lost Update bằng hai transaction đồng thời thật |
 | `npm run verify:tab-lock` | Kiểm chứng khóa tài khoản khi mở 2 tab |
+| `npm run test:auth` | Unit test timeout + circuit breaker của Gateway (không cần DB) |
+| `npm run test:evaluate` | Unit test logic điều kiện tiên quyết, kiểm tra đơn và batch |
+| `npm run verify:failover` | Kiểm chứng chống treo khi một node sập/treo |
 | `npm run test:reg` | Unit test cơ chế retry deadlock (không cần DB) |
 
-> Chi tiết thiết kế và cách kiểm chứng: xem [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md)
-> và [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md).
+> Chi tiết thiết kế và cách kiểm chứng: xem [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md),
+> [`CHONG_LOST_UPDATE_DEADLOCK.md`](./CHONG_LOST_UPDATE_DEADLOCK.md),
+> [`CHONG_NODE_SAP.md`](./CHONG_NODE_SAP.md) và
+> [`MON_TIEN_QUYET.md`](./MON_TIEN_QUYET.md).
 
 ---
 
@@ -302,12 +308,21 @@ Mật khẩu mặc định cho tất cả các tài khoản: **`123456`**
 - `GET  /api/me`: Lấy thông tin tài khoản và sinh viên đang đăng nhập
 - `GET  /api/accounts`: Danh sách tất cả tài khoản *(Yêu cầu ADMIN)*
 - `GET  /api/khoa`: Danh sách các khoa đang hoạt động
-- `GET  /api/health`: Kiểm tra trạng thái kết nối tới 4 cơ sở dữ liệu
+- `GET  /api/health`: Kiểm tra trạng thái kết nối tới các DB, 3 Node và Evaluate Service (song song, có timeout)
+- `GET  /api/health/live`: Liveness của riêng Gateway (không phụ thuộc Node/DB), dùng cho load balancer
 
 ### 2. Đăng Ký Học Phần (Gateway tổng hợp từ các Node)
 - `GET  /api/registration/periods`: Danh sách đợt đăng ký tín chỉ từ Shared DB
 - `GET  /api/registration/courses`: Danh mục môn học từ Shared DB
-- `GET  /api/registration/classes`: Lấy danh sách lớp học phần đang mở (tổng hợp đồng thời từ 3 Node)
-- `POST /api/registration/register`: Đăng ký lớp học phần (xử lý ACID transaction, khóa hàng FOR UPDATE, kiểm tra trùng lịch và ghi nhận sự kiện)
+- `GET  /api/registration/classes`: Lấy danh sách lớp học phần đang mở (tổng hợp đồng thời từ 3 Node; Node lỗi bị bỏ qua và báo qua header `X-Degraded-Nodes`)
+- `GET  /api/registration/prerequisites`: Trạng thái đủ/thiếu điều kiện tiên quyết của các môn đang mở (một query batch; kèm lý do chi tiết)
+- `POST /api/registration/register`: Đăng ký lớp học phần (xử lý ACID transaction, khóa hàng FOR UPDATE, kiểm tra **tiên quyết**, trùng lịch và ghi nhận sự kiện). Thiếu điều kiện → `400 PREREQUISITE_NOT_MET`
 - `POST /api/registration/cancel`: Hủy đăng ký lớp học phần và hoàn lại sĩ số
 - `GET  /api/registration/my-classes`: Xem danh sách các lớp học phần sinh viên đã đăng ký thành công
+
+### 3. Evaluate Service (Port 3004)
+- `POST /api/evaluate/prerequisites/check`: Kiểm tra điều kiện tiên quyết cho **một** môn
+  (`ma_sv`, `ma_mon`, `hoc_ky`, `nam_hoc`, `active_registrations`)
+- `POST /api/evaluate/prerequisites/check-batch`: Kiểm tra **nhiều** môn bằng một query
+  (`ma_sv`, `targets[]`, `active_registrations`) — dùng cho giao diện
+- `GET  /api/evaluate/students`, `GET /api/evaluate/grades`, `POST /api/evaluate/grades`: Danh sách sinh viên/lớp và chấm điểm

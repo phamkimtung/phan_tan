@@ -24,6 +24,7 @@ const { pools } = require('./config/db');
 const { initRedis, closeRedis, redisInfo, getRedis, withTimeout } = require('../shared/redis');
 const { rateLimit, createAdmission } = require('./lib/guards');
 const { acquireLock } = require('../shared/lock');
+const { createNodeClient } = require('./lib/nodeClient');
 
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');
@@ -77,36 +78,30 @@ const EVALUATE_SERVICE_URL = process.env.EVALUATE_SERVICE_URL || 'http://localho
 // Nếu node của bạn mount ở path khác (vd '/internal'), đổi đúng 1 chỗ này.
 const REG_PATH = '/api/registration';
 
-async function fetchNode(nodeName, endpoint, options = {}) {
-    const url = `${NODE_CONFIG[nodeName]}${endpoint}`;
-    const res = await fetch(url, options);
-    if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        const err = new Error(errBody.error || `Node ${nodeName} trả về ${res.status}`);
-        err.status = res.status;
-        throw err;
-    }
-    return res.json();
+// ==================== GỌI SERVICE NỘI BỘ AN TOÀN ====================
+// Mọi lời gọi sang Node khoa / Evaluate Service đều có timeout + circuit
+// breaker (xem auth-service/lib/nodeClient.js). Một node sập hoặc treo sẽ
+// fail-fast thay vì giữ request của Gateway vô hạn.
+const nodeClient = createNodeClient({
+    nodes: NODE_CONFIG,
+    evaluateUrl: EVALUATE_SERVICE_URL,
+});
+const fetchNode = nodeClient.callNode;
+const fetchEvaluate = nodeClient.callEvaluate;
+
+// Báo cho client biết dữ liệu trả về bị thiếu do có node không phản hồi.
+function setDegradedHeader(res, failures) {
+    if (!failures || failures.length === 0) return;
+    res.set('X-Degraded-Nodes', failures.map(f => f.node).join(','));
+    res.set('Warning', '199 gateway "Mot so node khong phan hoi; du lieu co the chua day du"');
 }
 
-async function fetchEvaluate(endpoint, options = {}) {
-    let response;
-    try {
-        response = await fetch(`${EVALUATE_SERVICE_URL}${endpoint}`, options);
-    } catch (cause) {
-        const error = new Error('Không thể kết nối Evaluate Service.');
-        error.status = 503;
-        error.cause = cause;
-        throw error;
-    }
-
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-        const error = new Error(payload.error || `Evaluate Service trả về ${response.status}`);
-        error.status = response.status;
-        throw error;
-    }
-    return payload;
+function makeError(status, code, message, extra = {}) {
+    const err = new Error(message);
+    err.status = status;
+    err.code = code;
+    Object.assign(err, extra);
+    return err;
 }
 
 // Chuẩn hoá response: node có thể trả [...] hoặc { data: [...] }
@@ -178,6 +173,66 @@ function studentWriteLock(req, res, next) {
     }).catch(next);
 }
 
+// ==================== HẠN CHÓT TOÀN REQUEST ====================
+// Lưới an toàn cuối cùng: dù một bước nào đó chậm bất thường, request cũng
+// không được giữ quá GATEWAY_REQUEST_TIMEOUT_MS. Khi hết hạn, controller bị
+// abort (hủy các fetch đang chờ) và client nhận 504 ngay.
+const GATEWAY_REQUEST_TIMEOUT_MS = Math.max(
+    3000,
+    Number(process.env.GATEWAY_REQUEST_TIMEOUT_MS || 15000),
+);
+
+// Kiểm tra tiên quyết là bước chặn đăng ký: phải có hạn rõ ràng nhưng đủ
+// rộng cho một query batch nhiều môn. Quá hạn -> fail-closed (không cho ghi).
+const PREREQUISITE_TIMEOUT_MS = Math.max(
+    500,
+    Number(process.env.PREREQUISITE_TIMEOUT_MS || 3000),
+);
+
+function requestDeadline(req, res, next) {
+    const controller = new AbortController();
+    req.signal = controller.signal;
+    req.timedOut = false;
+
+    const timer = setTimeout(() => {
+        req.timedOut = true;
+        controller.abort();
+        if (!res.headersSent) {
+            res.set('Retry-After', '2');
+            res.status(504).json({
+                error: 'Gateway xử lý quá lâu (một service không phản hồi). Vui lòng thử lại.',
+                code: 'GATEWAY_TIMEOUT',
+            });
+        }
+    }, GATEWAY_REQUEST_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+
+    res.once('finish', () => clearTimeout(timer));
+    res.once('close', () => {
+        clearTimeout(timer);
+        // Client bỏ đi -> hủy lời gọi ra ngoài để không chiếm connection.
+        controller.abort();
+    });
+
+    next();
+}
+
+// Trả lỗi thống nhất cho các route có gọi service ngoài.
+function sendRouteError(res, err, fallbackMessage) {
+    if (res.headersSent) return;
+    if (err && err.code === 'REQUEST_ABORTED') {
+        // Client đã ngắt kết nối, không cần trả lời.
+        return;
+    }
+    if (err && err.retryAfterMs) {
+        res.set('Retry-After', String(Math.max(1, Math.ceil(err.retryAfterMs / 1000))));
+    }
+    if (err && err.status) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+    }
+    return res.status(500).json({ error: `${fallbackMessage}: ${err ? err.message : 'lỗi không xác định'}` });
+}
+
 // ==================== ĐỊNH TUYẾN LỚP NHANH ====================
 // Trước đây mỗi lần đăng ký/hủy, Gateway tải TOÀN BỘ lớp của cả 3 node rồi
 // mới tìm 1 lớp. Với hàng nghìn request, đó là lượng truy vấn khổng lồ.
@@ -193,7 +248,7 @@ async function isProbablyFull(maLop) {
     }
 }
 
-async function resolveTargetClass(maLop) {
+async function resolveTargetClass(maLop, { signal } = {}) {
     const key = `catalog:class:${maLop}`;
     const redis = getRedis();
 
@@ -209,34 +264,53 @@ async function resolveTargetClass(maLop) {
         }
     }
 
+    const nodeNames = Object.keys(NODE_CONFIG);
     const results = await Promise.allSettled(
-        Object.keys(NODE_CONFIG).map(node =>
-            fetchNode(node, `${REG_PATH}/classes/${encodeURIComponent(maLop)}`)
+        nodeNames.map(node =>
+            fetchNode(node, `${REG_PATH}/classes/${encodeURIComponent(maLop)}`, { signal })
         )
     );
 
     let target = null;
-    for (const result of results) {
-        if (result.status !== 'fulfilled' || !result.value) continue;
-        const row = result.value.data || result.value;
-        if (row && row.ma_lop === maLop) {
-            target = row;
-            break;
+    const failures = [];
+    results.forEach((result, index) => {
+        const node = nodeNames[index];
+        if (result.status === 'rejected') {
+            failures.push({ node, error: result.reason?.message || 'unknown' });
+            return;
         }
+        const row = result.value?.data || result.value;
+        if (!target && row && row.ma_lop === maLop) target = row;
+    });
+
+    if (target) {
+        if (redis) {
+            try {
+                await withTimeout(
+                    redis.set(key, JSON.stringify(target), { EX: CLASS_META_TTL_SEC }),
+                    500,
+                    'classMetaSet',
+                );
+            } catch {
+                // Cache best-effort.
+            }
+        }
+        return target;
     }
 
-    if (target && redis) {
-        try {
-            await withTimeout(
-                redis.set(key, JSON.stringify(target), { EX: CLASS_META_TTL_SEC }),
-                500,
-                'classMetaSet',
-            );
-        } catch {
-            // Cache best-effort.
-        }
+    // Không tìm thấy lớp NHƯNG có node không trả lời: không được kết luận
+    // "lớp không tồn tại" (có thể lớp nằm đúng ở node đang sập). Fail-closed
+    // để tránh đăng ký/hủy sai.
+    if (failures.length > 0) {
+        throw makeError(
+            503,
+            'CLASS_LOOKUP_INCOMPLETE',
+            `Không xác định được lớp ${maLop} vì node ${failures.map(f => f.node).join(', ')} không phản hồi. Vui lòng thử lại sau.`,
+            { nodes: failures.map(f => f.node) },
+        );
     }
-    return target;
+
+    return null;
 }
 
 async function syncSharedRegistrations(maSv, registrations, status = null) {
@@ -314,7 +388,7 @@ const requireLecturer = (req, res, next) => {
     next();
 };
 
-async function getPrerequisiteError(maSv, target, activeRegistrations) {
+async function getPrerequisiteError(maSv, target, activeRegistrations, signal) {
     const result = await fetchEvaluate('/api/evaluate/prerequisites/check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -325,39 +399,45 @@ async function getPrerequisiteError(maSv, target, activeRegistrations) {
             nam_hoc: target.nam_hoc,
             active_registrations: activeRegistrations,
         }),
+        signal,
+        timeoutMs: PREREQUISITE_TIMEOUT_MS,
     });
     return result.error;
 }
 
-app.get('/api/grades', requireAuth, requireLecturer, async (req, res) => {
+app.get('/api/grades', requireAuth, requireLecturer, requestDeadline, async (req, res) => {
     try {
-        res.json(await fetchEvaluate('/api/evaluate/students'));
+        res.json(await fetchEvaluate('/api/evaluate/students', { signal: req.signal }));
     } catch (err) {
-        console.error('[GET /api/grades]', err);
-        res.status(err.status || 502).json({ error: err.message });
+        console.error('[GET /api/grades]', err.code || err.message);
+        sendRouteError(res, err, 'Không tải được điểm');
     }
 });
 
-app.get('/api/grades/:ma_sv/prerequisite-courses', requireAuth, requireLecturer, async (req, res) => {
+app.get('/api/grades/:ma_sv/prerequisite-courses', requireAuth, requireLecturer, requestDeadline, async (req, res) => {
     try {
         const studentId = encodeURIComponent(req.params.ma_sv);
-        res.json(await fetchEvaluate(`/api/evaluate/students/${studentId}/prerequisite-courses`));
+        res.json(await fetchEvaluate(
+            `/api/evaluate/students/${studentId}/prerequisite-courses`,
+            { signal: req.signal },
+        ));
     } catch (err) {
-        console.error('[GET /api/grades/:ma_sv/prerequisite-courses]', err);
-        res.status(err.status || 502).json({ error: err.message });
+        console.error('[GET /api/grades/:ma_sv/prerequisite-courses]', err.code || err.message);
+        sendRouteError(res, err, 'Không tải được môn tiên quyết');
     }
 });
 
-app.post('/api/grades', requireAuth, requireLecturer, async (req, res) => {
+app.post('/api/grades', requireAuth, requireLecturer, requestDeadline, async (req, res) => {
     try {
         res.json(await fetchEvaluate('/api/evaluate/grades', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(req.body || {}),
+            signal: req.signal,
         }));
     } catch (err) {
-        console.error('[POST /api/grades]', err);
-        res.status(err.status || 502).json({ error: err.message });
+        console.error('[POST /api/grades]', err.code || err.message);
+        sendRouteError(res, err, 'Không lưu được điểm');
     }
 });
 
@@ -399,15 +479,18 @@ app.get('/api/registration/courses', requireAuth, async (req, res) => {
 });
 
 // ==================== 3. AGGREGATOR: LỚP TỪ 3 NODE ====================
-app.get('/api/registration/classes', requireAuth, async (req, res) => {
+app.get('/api/registration/classes', requireAuth, requestDeadline, async (req, res) => {
     try {
         const { ma_khoa } = req.query;
         const nodes = ma_khoa ? [ma_khoa.toUpperCase()] : Object.keys(NODE_CONFIG);
 
+        // Gọi song song + timeout ngắn: một node sập không được kéo cả
+        // danh sách lớp chờ theo. Node lỗi bị loại khỏi kết quả và được
+        // báo qua header X-Degraded-Nodes.
         const promises = nodes.map(node =>
-            fetchNode(node, `${REG_PATH}/classes`)
+            fetchNode(node, `${REG_PATH}/classes`, { signal: req.signal })
                 .then(r => ({ ok: true, data: normalizeArray(r), node }))
-                .catch(e => ({ ok: false, data: [], node, error: e.message }))
+                .catch(e => ({ ok: false, data: [], node, error: e.message, code: e.code }))
         );
         const results = await Promise.all(promises);
 
@@ -417,15 +500,125 @@ app.get('/api/registration/classes', requireAuth, async (req, res) => {
                 failures.map(f => `${f.node}: ${f.error}`).join(' | '));
         }
 
+        if (failures.length === results.length) {
+            return res.status(503).json({
+                error: 'Không node nào phản hồi. Vui lòng thử lại sau.',
+                code: 'ALL_NODES_UNAVAILABLE',
+                nodes: failures.map(f => f.node),
+            });
+        }
+
+        setDegradedHeader(res, failures);
         const all = results.flatMap(r => r.data);
         res.json(all);
     } catch (err) {
-        res.status(500).json({ error: 'Lỗi Aggregator: ' + err.message });
+        sendRouteError(res, err, 'Lỗi Aggregator');
+    }
+});
+
+// ==================== 4. ĐIỀU KIỆN TIÊN QUYẾT CHO UI ====================
+// Trả về đủ/thiếu điều kiện cho các môn đang mở, kèm lý do cụ thể để
+// frontend hiển thị và khoá nút đăng ký. Server vẫn là chốt chặn cuối:
+// dù client bị sửa, POST /register vẫn kiểm tra lại và từ chối nếu thiếu.
+app.get('/api/registration/prerequisites', requireAuth, requestDeadline, async (req, res) => {
+    const maSv = req.session.user.ma_sv;
+    if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
+
+    try {
+        const periodResult = await pools.shared.query(`
+            SELECT hoc_ky, nam_hoc, trang_thai
+            FROM dot_dang_ky
+            ORDER BY CASE WHEN trang_thai = 'DANG_MO' THEN 0 ELSE 1 END, id DESC
+            LIMIT 1
+        `);
+        const period = periodResult.rows[0] || null;
+
+        const nodeNames = Object.keys(NODE_CONFIG);
+        const [classResults, myResults] = await Promise.all([
+            Promise.allSettled(nodeNames.map(node =>
+                fetchNode(node, `${REG_PATH}/classes`, { signal: req.signal })
+            )),
+            Promise.allSettled(nodeNames.map(node =>
+                fetchNode(
+                    node,
+                    `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
+                    { headers: { 'x-user-ma-sv': maSv }, signal: req.signal },
+                )
+            )),
+        ]);
+
+        // Thiếu dữ liệu một node -> không kết luận "đủ điều kiện" (có thể
+        // node đang sập chứa môn tiên quyết hoặc lớp song hành).
+        const failedNodes = [...new Set([
+            ...nodeNames.filter((_, i) => classResults[i].status === 'rejected'),
+            ...nodeNames.filter((_, i) => myResults[i].status === 'rejected'),
+        ])];
+        if (failedNodes.length > 0) {
+            throw makeError(
+                503,
+                'PREREQUISITE_LOOKUP_INCOMPLETE',
+                `Không kiểm tra được điều kiện tiên quyết vì node ${failedNodes.join(', ')} không phản hồi.`,
+                { nodes: failedNodes },
+            );
+        }
+
+        const classes = nodeNames.flatMap((_, i) => normalizeArray(classResults[i].value));
+        const activeRegistrations = nodeNames.flatMap((_, i) => normalizeArray(myResults[i].value));
+
+        // Mỗi môn chỉ hỏi một lần; giữ đúng học kỳ/năm học của lớp để xét SONG_HANH.
+        const targets = [];
+        const seenSubjects = new Set();
+        for (const row of classes) {
+            if (!row || !row.ma_mon || seenSubjects.has(row.ma_mon)) continue;
+            seenSubjects.add(row.ma_mon);
+            targets.push({
+                ma_mon: row.ma_mon,
+                hoc_ky: row.hoc_ky || period?.hoc_ky || '',
+                nam_hoc: row.nam_hoc || period?.nam_hoc || '',
+            });
+        }
+
+        let batch = { results: {} };
+        if (targets.length > 0) {
+            batch = await fetchEvaluate('/api/evaluate/prerequisites/check-batch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    ma_sv: maSv,
+                    targets,
+                    active_registrations: activeRegistrations,
+                }),
+                signal: req.signal,
+                timeoutMs: PREREQUISITE_TIMEOUT_MS,
+            });
+        }
+
+        // Chỉ trả các môn thực sự có điều kiện tiên quyết.
+        const subjects = {};
+        for (const [maMon, info] of Object.entries(batch.results || {})) {
+            if (!info || !Array.isArray(info.requirements) || info.requirements.length === 0) {
+                continue;
+            }
+            subjects[maMon] = {
+                eligible: Boolean(info.eligible),
+                error: info.error || null,
+                requirements: info.requirements,
+            };
+        }
+
+        res.json({
+            hoc_ky: period?.hoc_ky || null,
+            nam_hoc: period?.nam_hoc || null,
+            subjects,
+        });
+    } catch (err) {
+        console.error('[GET /api/registration/prerequisites]', err.code || err.message);
+        sendRouteError(res, err, 'Không tải được điều kiện tiên quyết');
     }
 });
 
 // ==================== 4. AGGREGATOR: LỚP SV ĐÃ ĐĂNG KÝ ====================
-app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
+app.get('/api/registration/my-classes', requireAuth, requestDeadline, async (req, res) => {
     const maSv = req.session.user.ma_sv;
     if (!maSv) return res.json([]);
 
@@ -434,10 +627,10 @@ app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
             fetchNode(
                 node,
                 `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
-                { headers: { 'x-user-ma-sv': maSv } }
+                { headers: { 'x-user-ma-sv': maSv }, signal: req.signal }
             )
                 .then(r => ({ ok: true, data: normalizeArray(r), node }))
-                .catch(e => ({ ok: false, data: [], node, error: e.message }))
+                .catch(e => ({ ok: false, data: [], node, error: e.message, code: e.code }))
         );
         const results = await Promise.all(promises);
 
@@ -447,17 +640,26 @@ app.get('/api/registration/my-classes', requireAuth, async (req, res) => {
                 failures.map(f => `${f.node}: ${f.error}`).join(' | '));
         }
 
+        if (failures.length === results.length) {
+            return res.status(503).json({
+                error: 'Không node nào phản hồi. Không thể tải danh sách lớp đã đăng ký.',
+                code: 'ALL_NODES_UNAVAILABLE',
+                nodes: failures.map(f => f.node),
+            });
+        }
+
+        setDegradedHeader(res, failures);
         const all = results.flatMap(r => r.data);
         await syncSharedRegistrations(maSv, all);
         res.json(all);
     } catch (err) {
         console.error('[Aggregator/my-classes shared DB sync]', err);
-        res.status(500).json({ error: err.message });
+        sendRouteError(res, err, 'Lỗi tải lớp đã đăng ký');
     }
 });
 
 // ==================== 5. ROUTER: ĐĂNG KÝ ====================
-app.post('/api/registration/register', requireAuth, registerRateLimit, admission, studentWriteLock, async (req, res) => {
+app.post('/api/registration/register', requireAuth, registerRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 
@@ -475,24 +677,37 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
             });
         }
 
-        // A. Lấy lớp đã đăng ký (check trùng lịch)
-        const myResults = await Promise.all(
-            Object.keys(NODE_CONFIG).map(node =>
+        // A. Lấy lớp đã đăng ký (check trùng lịch).
+        // BẮT BUỘC đủ cả 3 node: nếu 1 node sập mà ta coi như "không có lớp"
+        // thì có thể bỏ qua trùng lịch -> fail-closed, không ghi gì cả.
+        const nodeNames = Object.keys(NODE_CONFIG);
+        const myResults = await Promise.allSettled(
+            nodeNames.map(node =>
                 fetchNode(node, `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
-                    { headers: { 'x-user-ma-sv': maSv } })
-                    .then(normalizeArray)
-                    .catch(() => [])
+                    { headers: { 'x-user-ma-sv': maSv }, signal: req.signal })
             )
         );
-        const allMy = myResults.flat();
+        const failedNodes = nodeNames.filter((_, index) => myResults[index].status === 'rejected');
+        if (failedNodes.length > 0) {
+            throw makeError(
+                503,
+                'NODE_UNAVAILABLE',
+                `Không kiểm tra được lịch học vì node ${failedNodes.join(', ')} không phản hồi. Chưa có thay đổi nào được ghi, vui lòng thử lại sau.`,
+                { nodes: failedNodes },
+            );
+        }
+        const allMy = myResults.flatMap(result => normalizeArray(result.value));
 
         // B. Chỉ lấy đúng lớp đích (cache Redis + endpoint nhẹ theo PK)
-        const target = await resolveTargetClass(ma_lop);
+        const target = await resolveTargetClass(ma_lop, { signal: req.signal });
         if (!target) return res.status(404).json({ error: 'Lớp không tồn tại.' });
 
-        const prerequisiteResult = await getPrerequisiteError(maSv, target, allMy);
+        const prerequisiteResult = await getPrerequisiteError(maSv, target, allMy, req.signal);
         if (prerequisiteResult) {
-            return res.status(400).json({ error: prerequisiteResult });
+            return res.status(400).json({
+                error: prerequisiteResult,
+                code: 'PREREQUISITE_NOT_MET',
+            });
         }
 
         // C. Kiểm tra trùng lịch
@@ -513,6 +728,8 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
             return res.status(500).json({ error: `Không tìm thấy node cho khoa ${target.ma_khoa}` });
         }
 
+        if (req.timedOut) return;
+
         const result = await fetchNode(targetNode, `${REG_PATH}/register`, {
             method: 'POST',
             headers: {
@@ -520,6 +737,7 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
                 'x-user-ma-sv': maSv,
             },
             body: JSON.stringify({ ma_lop }),
+            signal: req.signal,
         });
         try {
             await syncSharedRegistrations(maSv, [{
@@ -544,34 +762,47 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
         }
         return res.json(result);
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
-        return res.status(500).json({ error: 'Lỗi Router Đăng ký: ' + err.message });
+        console.error('[POST /api/registration/register]', err.code || err.message);
+        return sendRouteError(res, err, 'Lỗi Router Đăng ký');
     }
 });
 
 // ==================== 6. ROUTER: XÁC NHẬN TẤT CẢ SLOT ĐANG GIỮ ====================
-app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, studentWriteLock, async (req, res) => {
+app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
     const maSv = req.session.user.ma_sv;
     const confirmed = [];
 
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
-        const registrationsByNode = await Promise.all(
-            Object.keys(NODE_CONFIG).map(async node => {
-                const result = await fetchNode(
-                    node,
-                    `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
-                    { headers: { 'x-user-ma-sv': maSv } }
-                );
-                return {
-                    node,
-                    registrations: normalizeArray(result),
-                    pending: normalizeArray(result)
-                        .filter(registration => registration.trang_thai === 'PENDING'),
-                };
-            })
+        // Phải đọc đủ 3 node mới biết chính xác lớp nào đang giữ chỗ.
+        // Node sập -> fail-closed, không xác nhận thiếu.
+        const nodeNames = Object.keys(NODE_CONFIG);
+        const myResults = await Promise.allSettled(
+            nodeNames.map(node => fetchNode(
+                node,
+                `${REG_PATH}/my-classes?ma_sv=${encodeURIComponent(maSv)}`,
+                { headers: { 'x-user-ma-sv': maSv }, signal: req.signal }
+            ))
         );
+        const failedNodes = nodeNames.filter((_, index) => myResults[index].status === 'rejected');
+        if (failedNodes.length > 0) {
+            throw makeError(
+                503,
+                'NODE_UNAVAILABLE',
+                `Không tải được danh sách lớp đang giữ vì node ${failedNodes.join(', ')} không phản hồi. Chưa xác nhận gì, vui lòng thử lại sau.`,
+                { nodes: failedNodes },
+            );
+        }
+
+        const registrationsByNode = nodeNames.map((node, index) => {
+            const registrations = normalizeArray(myResults[index].value);
+            return {
+                node,
+                registrations,
+                pending: registrations.filter(registration => registration.trang_thai === 'PENDING'),
+            };
+        });
         const pendingByNode = registrationsByNode.filter(item => item.pending.length > 0);
 
         if (pendingByNode.length === 0) {
@@ -583,12 +814,18 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
             const prerequisiteResult = await getPrerequisiteError(
                 maSv,
                 registration,
-                activeRegistrations
+                activeRegistrations,
+                req.signal,
             );
             if (prerequisiteResult) {
-                return res.status(400).json({ error: prerequisiteResult });
+                return res.status(400).json({
+                    error: prerequisiteResult,
+                    code: 'PREREQUISITE_NOT_MET',
+                });
             }
         }
+
+        if (req.timedOut) return;
 
         for (const { node, pending } of pendingByNode) {
             const maLops = pending.map(registration => registration.ma_lop);
@@ -599,6 +836,7 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
                     'x-user-ma-sv': maSv,
                 },
                 body: JSON.stringify({ ma_lop: maLops }),
+                signal: req.signal,
             });
             confirmed.push(...pending);
         }
@@ -617,18 +855,18 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
             } catch (syncError) {
                 console.error('[Confirm-all shared DB sync failed]', syncError);
             }
+            if (res.headersSent) return;
             return res.status(err.status || 500).json({
                 error: `Đã xác nhận một phần (${confirmed.map(reg => reg.ma_lop).join(', ')}); phần còn lại chưa hoàn tất. ${err.message}`,
                 ma_lop_da_xac_nhan: confirmed.map(registration => registration.ma_lop),
             });
         }
-        if (err.status) return res.status(err.status).json({ error: err.message });
-        return res.status(500).json({ error: 'Lỗi xác nhận đăng ký: ' + err.message });
+        return sendRouteError(res, err, 'Lỗi xác nhận đăng ký');
     }
 });
 
 // ==================== 7. ROUTER: HỦY ====================
-app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, studentWriteLock, async (req, res) => {
+app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
     const maSv = req.session.user.ma_sv;
 
@@ -636,13 +874,15 @@ app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, stu
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
-        const target = await resolveTargetClass(ma_lop);
+        const target = await resolveTargetClass(ma_lop, { signal: req.signal });
         if (!target) return res.status(404).json({ error: 'Không tìm thấy lớp.' });
 
         const targetNode = (target.ma_khoa || '').toUpperCase();
         if (!NODE_CONFIG[targetNode]) {
             return res.status(500).json({ error: `Không tìm thấy node cho khoa ${target.ma_khoa}` });
         }
+
+        if (req.timedOut) return;
 
         const result = await fetchNode(targetNode, `${REG_PATH}/cancel`, {
             method: 'POST',
@@ -651,6 +891,7 @@ app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, stu
                 'x-user-ma-sv': maSv,
             },
             body: JSON.stringify({ ma_lop }),
+            signal: req.signal,
         });
         await syncSharedRegistrations(maSv, [{
             ma_lop,
@@ -659,34 +900,59 @@ app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, stu
         }]);
         return res.json(result);
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
-        return res.status(500).json({ error: 'Lỗi Router Hủy: ' + err.message });
+        console.error('[POST /api/registration/cancel]', err.code || err.message);
+        return sendRouteError(res, err, 'Lỗi Router Hủy');
     }
 });
 
 // ==================== 8. HEALTH CHECK ====================
-app.get('/api/health', async (req, res) => {
-    const out = {};
-    for (const [name, pool] of Object.entries(pools)) {
-        if (!pool) { out[name] = 'not configured'; continue; }
-        try { await pool.query('SELECT 1'); out[name] = 'ok'; }
-        catch (e) { out[name] = 'fail: ' + e.message; }
-    }
+// Liveness: chỉ kiểm tra chính Gateway, không phụ thuộc Node/DB. Dùng cho
+// load balancer để không "giết" Gateway chỉ vì một node khoa đang sập.
+app.get('/api/health/live', (req, res) => {
+    res.json({ ok: true, service: 'auth-service', uptime: process.uptime() });
+});
 
-    out.nodes = {};
-    for (const node of Object.keys(NODE_CONFIG)) {
+app.get('/api/health', async (req, res) => {
+    // Dò song song + timeout ngắn: health check không được treo 3×3 giây
+    // (node) hoặc chờ Neon cold-start hàng chục giây (DB).
+    const HEALTH_PROBE_TIMEOUT_MS = Math.max(
+        300,
+        Number(process.env.HEALTH_PROBE_TIMEOUT_MS || 1500),
+    );
+
+    const probeDb = (pool) => new Promise(resolve => {
+        const timer = setTimeout(() => resolve('timeout'), HEALTH_PROBE_TIMEOUT_MS);
+        if (timer.unref) timer.unref();
+        pool.query('SELECT 1')
+            .then(() => resolve('ok'))
+            .catch(e => resolve('fail: ' + e.message))
+            .finally(() => clearTimeout(timer));
+    });
+
+    const dbResults = await Promise.all(
+        Object.entries(pools).map(async ([name, pool]) => [
+            name,
+            pool ? await probeDb(pool) : 'not configured',
+        ])
+    );
+    const out = Object.fromEntries(dbResults);
+
+    const nodeNames = Object.keys(NODE_CONFIG);
+    const probes = await Promise.all(nodeNames.map(async node => {
         try {
             const r = await fetch(`${NODE_CONFIG[node]}${REG_PATH}/classes`, {
-                signal: AbortSignal.timeout(3000),
+                signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
             });
-            out.nodes[node] = r.ok ? 'ok' : `fail: ${r.status}`;
+            return [node, r.ok ? 'ok' : `fail: ${r.status}`];
         } catch (e) {
-            out.nodes[node] = 'fail: ' + e.message;
+            return [node, 'fail: ' + e.message];
         }
-    }
+    }));
+    out.nodes = Object.fromEntries(probes);
+
     try {
         const evaluateResponse = await fetch(`${EVALUATE_SERVICE_URL}/health`, {
-            signal: AbortSignal.timeout(3000),
+            signal: AbortSignal.timeout(HEALTH_PROBE_TIMEOUT_MS),
         });
         out.evaluateService = evaluateResponse.ok ? 'ok' : `fail: ${evaluateResponse.status}`;
     } catch (err) {
@@ -695,6 +961,10 @@ app.get('/api/health', async (req, res) => {
 
     out.sharedSyncMode = SHARED_SYNC_MODE;
     out.redis = redisInfo();
+    out.breakers = nodeClient.snapshot();
+    out.degraded = Object.values(out.nodes).some(status => status !== 'ok')
+        || out.evaluateService !== 'ok'
+        || Object.keys(pools).some(name => out[name] !== 'ok' && out[name] !== 'not configured');
 
     res.json(out);
 });
@@ -707,7 +977,13 @@ const server = app.listen(PORT, () => {
     Object.entries(NODE_CONFIG).forEach(([k, v]) => console.log(`   - ${k}: ${v}${REG_PATH}`));
     console.log(`🔗 Evaluate Service: ${EVALUATE_SERVICE_URL}`);
     console.log(`🔁 Shared DB sync mode: ${SHARED_SYNC_MODE}${DIRECT_SHARED_SYNC ? ' (Gateway ghi trực tiếp)' : ' (qua Kafka consumer)'}`);
+    console.log(`⏱  Timeout: node GET ${process.env.NODE_READ_TIMEOUT_MS || 2500}ms, node POST ${process.env.NODE_WRITE_TIMEOUT_MS || 8000}ms, evaluate ${process.env.EVALUATE_TIMEOUT_MS || 2000}ms, prerequisite ${PREREQUISITE_TIMEOUT_MS}ms, request ${GATEWAY_REQUEST_TIMEOUT_MS}ms`);
 });
+
+// Không giữ socket vô hạn khi client/service đối tác ngừng phản hồi.
+server.keepAliveTimeout = Number(process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS || 65000);
+server.headersTimeout = Number(process.env.HTTP_HEADERS_TIMEOUT_MS || 66000);
+server.requestTimeout = Math.max(30000, GATEWAY_REQUEST_TIMEOUT_MS + 5000);
 
 initRedis({ label: 'gateway' }).catch(() => null);
 
