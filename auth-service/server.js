@@ -25,6 +25,7 @@ const { initRedis, closeRedis, redisInfo, getRedis, withTimeout } = require('../
 const { rateLimit, createAdmission } = require('./lib/guards');
 const { acquireLock } = require('../shared/lock');
 const { createNodeClient } = require('./lib/nodeClient');
+const { verifyToken, userFromPayload } = require('./lib/sessionToken');
 const {
     installProcessGuards,
     installHttpSafety,
@@ -59,9 +60,50 @@ app.use(session({
     cookie: { httpOnly: true, maxAge: 24 * 60 * 60 * 1000 },
 }));
 
+// ==================== ĐỊNH DANH THEO TAB ====================
+// Cookie session là duy nhất cho cả trình duyệt, nên 2 tab đăng nhập 2 tài
+// khoản khác nhau sẽ ghi đè nhau. Client mới lưu token riêng trong
+// sessionStorage của từng tab và gửi qua `Authorization: Bearer`.
+//
+// Quy tắc:
+//   - CÓ header Authorization  -> chỉ tin token. Token sai/hết hạn thì trả
+//     401, KHÔNG fallback cookie (tránh nhầm sang tài khoản của tab khác).
+//   - KHÔNG có header         -> fallback cookie session (tương thích ngược).
+function resolveAuth(req, res, next) {
+    const header = req.headers.authorization;
+
+    if (!header) {
+        req.authUser = req.session?.user || null;
+        req.authSource = req.authUser ? 'session' : 'none';
+        return next();
+    }
+
+    const match = /^Bearer\s+(.+)$/i.exec(String(header).trim());
+    if (!match) {
+        req.authUser = null;
+        req.authError = 'AUTH_TOKEN_INVALID';
+        return next();
+    }
+
+    const payload = verifyToken(match[1].trim());
+    if (!payload) {
+        req.authUser = null;
+        req.authError = 'AUTH_TOKEN_INVALID';
+        return next();
+    }
+
+    req.authUser = userFromPayload(payload);
+    req.authSource = 'token';
+    return next();
+}
+
+app.use(resolveAuth);
+
 // ==================== ĐIỀU HƯỚNG GỐC ====================
+// Server không đọc được sessionStorage của tab, nên không thể biết tab nào
+// đang đăng nhập ai. Luôn đưa về trang đăng nhập; dashboard.html tự kiểm tra
+// token của chính tab đó qua /api/me.
 app.get('/', (req, res) => {
-    if (req.session?.user) return res.redirect('/dashboard.html');
     res.redirect('/login.html');
 });
 
@@ -144,7 +186,7 @@ const GATEWAY_LOCK_TTL_MS = Math.max(5000, Number(process.env.GATEWAY_LOCK_TTL_M
 const GATEWAY_LOCK_WAIT_MS = Math.max(0, Number(process.env.GATEWAY_LOCK_WAIT_MS || 3000));
 
 function studentWriteLock(req, res, next) {
-    const maSv = req.session?.user?.ma_sv;
+    const maSv = req.authUser?.ma_sv;
     if (!maSv) return next();
 
     acquireLock(`lock:gateway:student:${maSv}`, {
@@ -368,7 +410,15 @@ async function syncSharedRegistrations(maSv, registrations, status = null) {
 
 // Middleware kiểm tra đăng nhập
 const requireAuth = (req, res, next) => {
-    if (!req.session?.user) return res.status(401).json({ error: 'Vui lòng đăng nhập.' });
+    if (req.authError) {
+        return res.status(401).json({
+            error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.',
+            code: req.authError,
+        });
+    }
+    if (!req.authUser) {
+        return res.status(401).json({ error: 'Vui lòng đăng nhập.', code: 'UNAUTHENTICATED' });
+    }
     next();
 };
 
@@ -387,7 +437,7 @@ function findOverlap(existingLichHoc, newLichHoc) {
 }
 
 const requireLecturer = (req, res, next) => {
-    if (req.session.user.vai_tro !== 'GIANG_VIEN') {
+    if (req.authUser?.vai_tro !== 'GIANG_VIEN') {
         return res.status(403).json({ error: 'Chỉ giảng viên mới được sử dụng chức năng chấm điểm.' });
     }
     next();
@@ -526,7 +576,7 @@ app.get('/api/registration/classes', requireAuth, requestDeadline, async (req, r
 // frontend hiển thị và khoá nút đăng ký. Server vẫn là chốt chặn cuối:
 // dù client bị sửa, POST /register vẫn kiểm tra lại và từ chối nếu thiếu.
 app.get('/api/registration/prerequisites', requireAuth, requestDeadline, async (req, res) => {
-    const maSv = req.session.user.ma_sv;
+    const maSv = req.authUser.ma_sv;
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
@@ -624,7 +674,7 @@ app.get('/api/registration/prerequisites', requireAuth, requestDeadline, async (
 
 // ==================== 4. AGGREGATOR: LỚP SV ĐÃ ĐĂNG KÝ ====================
 app.get('/api/registration/my-classes', requireAuth, requestDeadline, async (req, res) => {
-    const maSv = req.session.user.ma_sv;
+    const maSv = req.authUser.ma_sv;
     if (!maSv) return res.json([]);
 
     try {
@@ -666,7 +716,7 @@ app.get('/api/registration/my-classes', requireAuth, requestDeadline, async (req
 // ==================== 5. ROUTER: ĐĂNG KÝ ====================
 app.post('/api/registration/register', requireAuth, registerRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
-    const maSv = req.session.user.ma_sv;
+    const maSv = req.authUser.ma_sv;
 
     if (!ma_lop) return res.status(400).json({ error: 'Thiếu mã lớp.' });
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
@@ -774,7 +824,7 @@ app.post('/api/registration/register', requireAuth, registerRateLimit, admission
 
 // ==================== 6. ROUTER: XÁC NHẬN TẤT CẢ SLOT ĐANG GIỮ ====================
 app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
-    const maSv = req.session.user.ma_sv;
+    const maSv = req.authUser.ma_sv;
     const confirmed = [];
 
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
@@ -918,7 +968,7 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
 // ==================== 7. ROUTER: HỦY ====================
 app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, studentWriteLock, requestDeadline, async (req, res) => {
     const ma_lop = req.body.ma_lop || req.body.ma_lhp;
-    const maSv = req.session.user.ma_sv;
+    const maSv = req.authUser.ma_sv;
 
     if (!ma_lop) return res.status(400).json({ error: 'Thiếu mã lớp.' });
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });

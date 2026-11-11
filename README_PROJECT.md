@@ -28,11 +28,12 @@ giảm tải; PostgreSQL là chốt chặn cuối.
 
 ```text
 Browser
-  │ HTTP + session cookie
+  │ HTTP + token phiên theo tab (Authorization: Bearer)
+  │ (cookie session chỉ là fallback cho client cũ)
   ▼
 auth-service (Gateway, 3000)
   ├── phục vụ frontend/
-  ├── đăng nhập, session, phân quyền
+  ├── đăng nhập, token phiên theo tab, phân quyền
   ├── aggregator danh sách lớp từ 3 Node
   ├── kiểm tra tiên quyết qua Evaluate Service
   └── router đăng ký/xác nhận/hủy tới Node sở hữu lớp
@@ -54,9 +55,10 @@ Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **k
 
 | Thư mục/tệp | Trách nhiệm |
 |---|---|
-| `auth-service/server.js` | Express Gateway, session, aggregator, router đăng ký, health |
+| `auth-service/server.js` | Express Gateway, xác thực token/session, aggregator, router đăng ký, health |
 | `auth-service/config/db.js` | Pool Shared DB + 3 Node DB |
 | `auth-service/controllers/` | Đăng nhập/đăng xuất, thông tin tài khoản, khoa |
+| `auth-service/lib/sessionToken.js` | Ký/xác thực token phiên theo tab (HMAC-SHA256) |
 | `auth-service/lib/guards.js` | Rate limit Redis + admission control |
 | `auth-service/lib/nodeClient.js` | Timeout, circuit breaker, bulkhead khi gọi Node/Evaluate |
 | `auth-service/routes/` | `/api/login`, `/api/logout`, `/api/me`, `/api/accounts`, `/api/khoa` |
@@ -100,7 +102,9 @@ Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **k
   bọc `asyncHandler` để lỗi đi vào middleware thay vì làm chết process.
 - PostgreSQL/NeonDB cho lưu trữ.
 - Redis/Upstash: slot counter, khóa phân tán, cache, rate limit.
-- `express-session` cho phiên đăng nhập (lưu trong bộ nhớ process).
+- `express-session` cho phiên dự phòng qua cookie (tương thích ngược).
+- Token phiên theo tab: HMAC-SHA256 bằng `SESSION_SECRET`, lưu ở `sessionStorage`
+  và gửi qua `Authorization: Bearer`.
 - KafkaJS cho Outbox/Sync khi đã cấu hình broker.
 - Frontend HTML/CSS/JavaScript thuần.
 
@@ -171,7 +175,8 @@ Các biến chính:
 | `SYNC_SERVICE_PORT` | Cổng Sync; mặc định `3005` |
 | `NODE_CNTT_URL_INTERNAL`, `NODE_KT_URL_INTERNAL`, `NODE_CK_URL_INTERNAL` | URL nội bộ Gateway gọi Node |
 | `EVALUATE_SERVICE_URL` | URL nội bộ Gateway gọi Evaluate |
-| `SESSION_SECRET` | Khóa ký session; dùng chuỗi ngẫu nhiên |
+| `SESSION_SECRET` | Khóa ký cookie session và token phiên theo tab; dùng chuỗi ngẫu nhiên |
+| `AUTH_TOKEN_TTL_SEC` | Thời hạn token phiên theo tab (giây); mặc định `86400` (24 giờ) |
 | `KAFKA_BOOTSTRAP_SERVERS` | Kafka broker; tùy chọn |
 | `KAFKA_USER`, `KAFKA_PASSWORD` | Thông tin xác thực Kafka |
 | `KAFKA_SASL_MECHANISM` | `plain`, `scram-sha-256`, `scram-sha-512`, `none` |
@@ -352,12 +357,14 @@ Chi tiết: [`CHONG_CRASH_CASCADING.md`](./CHONG_CRASH_CASCADING.md).
 ## 9. API quan trọng
 
 Các endpoint dưới đây gọi qua `http://localhost:3000`. Endpoint nghiệp vụ yêu
-cầu đăng nhập, trừ khi nêu khác.
+cầu đăng nhập, trừ khi nêu khác. Client gửi token của tab qua
+`Authorization: Bearer <token>`; không có header thì Gateway fallback cookie
+session.
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
-| `POST` | `/api/login` | Đăng nhập `{ "username", "password" }` |
-| `POST` | `/api/logout` | Hủy session |
+| `POST` | `/api/login` | Đăng nhập `{ "username", "password" }`; trả `token` + `user` |
+| `POST` | `/api/logout` | Đăng xuất tab hiện tại (xóa token; không phá tab khác) |
 | `GET` | `/api/me` | Tài khoản hiện tại |
 | `GET` | `/api/accounts` | Danh sách tài khoản (ADMIN) |
 | `GET` | `/api/khoa` | Danh sách khoa |
@@ -387,7 +394,7 @@ mật khẩu seed ban đầu là `123456`. Chỉ dùng ở môi trường phát 
 | Hiện tượng | Kiểm tra |
 |---|---|
 | Không đăng nhập được | Shared DB, trạng thái tài khoản, thông tin đăng nhập |
-| Bị đưa về trang đăng nhập sau restart Gateway | Session lưu trong bộ nhớ; đăng nhập lại |
+| Bị đưa về trang đăng nhập sau restart Gateway | Session cookie lưu trong bộ nhớ process; token theo tab vẫn dùng được đến khi hết hạn | Đăng nhập lại nếu cookie là nguồn xác thực duy nhất |
 | Một khoa không tải lớp | `GET /api/health`, tiến trình Node, `NODE_NAME`, URL nội bộ, port |
 | Đăng ký trả `503 NODE_UNAVAILABLE` | Một Node không phản hồi; xem `nodes` trong `/api/health` |
 | Đăng ký trả `400 PREREQUISITE_NOT_MET` | Chưa đạt tiên quyết/song hành sai kỳ; xem `MON_TIEN_QUYET.md` |

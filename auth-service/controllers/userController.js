@@ -7,7 +7,7 @@ const { pools } = require('../config/db');
  */
 async function getMe(req, res) {
     try {
-        const maTk = req.session.user.ma_tk;
+        const maTk = req.authUser.ma_tk;
         const query = `
             SELECT tk.ma_tk, tk.username, tk.ma_sv, tk.vai_tro, tk.trang_thai,
                    tk.last_login, tk.created_at,

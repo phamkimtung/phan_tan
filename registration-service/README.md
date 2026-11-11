@@ -28,7 +28,8 @@ npm run start:reg      # cả 3 node
 - Ghi `outbox_event` trong cùng transaction nghiệp vụ để đồng bộ Shared DB.
 - Cung cấp health/readiness cho Gateway và supervisor.
 
-Node **không** xác thực người dùng. Gateway đã xác thực session và truyền mã
+Node **không** xác thực người dùng. Gateway đã xác thực token phiên (theo tab)
+hoặc session cookie và truyền mã
 sinh viên qua header `x-user-ma-sv`. Vì vậy **không mở trực tiếp Node ra
 Internet**.
 

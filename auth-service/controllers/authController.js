@@ -1,6 +1,7 @@
 // controllers/authController.js
 const bcrypt = require('bcryptjs');
 const { pools } = require('../config/db');
+const { issueToken } = require('../lib/sessionToken');
 
 /**
  * Đăng nhập
@@ -42,7 +43,8 @@ async function login(req, res) {
             [tk.ma_tk]
         );
 
-        // Lưu thông tin vào session
+        // Cookie session vẫn được tạo để tương thích ngược (client cũ).
+        // Nhưng client mới dùng token theo tab, gửi qua Authorization.
         req.session.user = {
             ma_tk: tk.ma_tk,
             username: tk.username,
@@ -51,11 +53,16 @@ async function login(req, res) {
             ho_ten: tk.ho_ten,
         };
 
+        const { token, expiresIn } = issueToken(req.session.user);
+
         res.json({
             ok: true,
             message: 'Đăng nhập thành công!',
             vai_tro: tk.vai_tro,
             user: req.session.user,
+            token,
+            token_type: 'Bearer',
+            expires_in: expiresIn,
         });
     } catch (err) {
         console.error('[authController.login]', err);
@@ -66,20 +73,27 @@ async function login(req, res) {
 /**
  * Đăng xuất
  * POST /api/logout hoặc POST /api/auth/logout
+ *
+ * - Token theo tab: client chỉ cần xóa token trong sessionStorage của tab đó.
+ *   Server KHÔNG hủy cookie session dùng chung, tránh đăng xuất oan các tab
+ *   đang đăng nhập tài khoản khác.
+ * - Cookie session (client cũ): hủy session như hành vi trước đây.
  */
 function logout(req, res) {
-    if (req.session) {
-        req.session.destroy((err) => {
-            if (err) {
-                console.error('[authController.logout]', err);
-                return res.status(500).json({ error: 'Không thể đăng xuất.' });
-            }
-            res.clearCookie('connect.sid');
-            res.json({ ok: true, message: 'Đăng xuất thành công.' });
-        });
-    } else {
-        res.json({ ok: true, message: 'Đã đăng xuất.' });
+    const usingTabToken = Boolean(req.headers.authorization);
+
+    if (usingTabToken || !req.session) {
+        return res.json({ ok: true, message: 'Đăng xuất thành công.' });
     }
+
+    req.session.destroy((err) => {
+        if (err) {
+            console.error('[authController.logout]', err);
+            return res.status(500).json({ error: 'Không thể đăng xuất.' });
+        }
+        res.clearCookie('connect.sid');
+        res.json({ ok: true, message: 'Đăng xuất thành công.' });
+    });
 }
 
 module.exports = {

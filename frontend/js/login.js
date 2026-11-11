@@ -47,6 +47,15 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             showAlert('Đăng nhập thành công! Đang chuyển hướng...', false);
+            // Lưu token riêng của TAB này (sessionStorage). Nhờ vậy tab khác
+            // đăng nhập tài khoản khác không ghi đè phiên của tab hiện tại.
+            if (window.XLinkAuth) {
+                if (data.token) {
+                    window.XLinkAuth.setToken(data.token);
+                } else {
+                    window.XLinkAuth.clearToken();
+                }
+            }
             setTimeout(() => {
                 window.location.href = '/dashboard.html';
             }, 600);

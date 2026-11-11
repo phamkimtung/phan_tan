@@ -302,12 +302,11 @@ npm start
 - `57014` (statement timeout) **không** được retry vì transaction có thể đã chạy
   quá lâu; trả `503 OVERLOADED` để người dùng thử lại.
 
-## 7. Một tài khoản đăng nhập 2 tab
+## 7. Nhiều tab trong cùng một trình duyệt
 
-### 7.1. Vấn đề
+### 7.1. Hai vấn đề khác nhau
 
-Hai tab của cùng trình duyệt dùng chung cookie session, nhưng mỗi tab giữ một
-bản dữ liệu riêng. Nếu cả hai tab cùng thao tác:
+**a) Cùng một tài khoản mở 2 tab** — vấn đề đồng bộ và khóa:
 
 - Tab B vẫn hiển thị sĩ số/trạng thái cũ sau khi tab A đăng ký.
 - Hai tab có thể đăng ký **hai lớp khác node** cùng lúc. Khóa theo từng Node
@@ -315,7 +314,51 @@ bản dữ liệu riêng. Nếu cả hai tab cùng thao tác:
   "không trùng lịch" và cùng ghi → tạo trùng lịch.
 - Người dùng nhận lỗi khó hiểu (`BUSY`, `ALREADY_HELD`) hoặc thao tác bị treo.
 
-### 7.2. Cách xử lý
+**b) Hai tab đăng nhập 2 tài khoản khác nhau** — vấn đề danh tính:
+
+- Cookie `connect.sid` của `express-session` là duy nhất cho cả trình duyệt.
+  Tab đăng nhập sau ghi đè cookie của tab trước, nên cả 2 tab cùng gọi API bằng
+  một sinh viên dù giao diện mỗi tab đã đăng nhập tài khoản riêng.
+- Không thể tạo 2 cookie khác nhau cho 2 tab của cùng một trình duyệt. Vì vậy
+  danh tính phải được giữ ở nơi có phạm vi theo tab: `sessionStorage`.
+
+### 7.2. Phiên đăng nhập theo tab
+
+**a) Token riêng cho từng tab**
+
+`POST /api/login` trả thêm `token` (HMAC-SHA256, ký bằng `SESSION_SECRET`).
+Token chứa `ma_tk`, `username`, `vai_tro`, `ma_sv`, `ho_ten`, `iat`, `exp`,
+`jti`; không chứa mật khẩu/hash và không thể sửa nếu không biết khóa ký.
+Module: `auth-service/lib/sessionToken.js`.
+
+Frontend (`frontend/js/authClient.js`) lưu token vào `sessionStorage` với khóa
+`xlink.authToken` và gắn header `Authorization: Bearer <token>` cho mọi request
+API. `sessionStorage` có phạm vi theo tab nên 2 tab giữ 2 token độc lập.
+
+**b) Server ưu tiên token, cookie chỉ là dự phòng**
+
+`resolveAuth` trong `auth-service/server.js`:
+
+- Có header `Authorization` → chỉ tin token. Token sai/hết hạn trả `401`, **không**
+  fallback cookie (tránh nhầm sang tài khoản của tab khác).
+- Không có header → fallback `req.session.user` cho client cũ.
+
+Các middleware/route dùng `req.authUser` thay cho `req.session.user`.
+
+**c) Đăng xuất và hết hạn**
+
+- Đăng xuất có token chỉ xóa token của tab hiện tại; server **không** hủy cookie
+  session dùng chung, nên tab khác đang đăng nhập tài khoản khác không bị ảnh
+  hưởng.
+- Mọi response `401` khiến tab xóa token và chuyển về `/login.html`.
+- Token hết hạn sau `AUTH_TOKEN_TTL_SEC` giây (mặc định 24 giờ).
+- Trang `/` luôn chuyển về `/login.html`; `dashboard.html` tự kiểm tra token
+  của chính tab qua `/api/me` (server không đọc được `sessionStorage`).
+- Khi mở tab mới bằng liên kết, trình duyệt có thể sao chép `sessionStorage`.
+  Tab đó chỉ cần vào `/login.html` và đăng nhập tài khoản khác; token cũ trong
+  tab sẽ bị ghi đè, tab gốc không đổi.
+
+### 7.3. Khóa và đồng bộ khi thao tác
 
 **a) Khóa theo tài khoản ở Gateway (quan trọng nhất)**
 
@@ -348,50 +391,58 @@ không chặn đăng ký; khi đó DB vẫn là chốt chặn cuối.
 
 `frontend/js/tabSync.js` dùng `BroadcastChannel` (fallback `localStorage`):
 
-- Tab vừa đăng ký/hủy/xác nhận phát sự kiện `registration-changed`.
+- Tab vừa đăng ký/hủy/xác nhận phát sự kiện `registration-changed` kèm `maSv`.
 - Tab còn lại hiện thông báo "Dữ liệu vừa được cập nhật từ tab khác..." và tự
-  gọi lại `loadRegistrationData()`.
+  gọi lại `loadRegistrationData()` — nhưng chỉ khi thông báo đến từ **cùng một
+  sinh viên**. Tab của sinh viên khác bỏ qua.
 - Mỗi tab có `tabId` riêng trong `sessionStorage`.
-- `acquireActionLock` dùng `localStorage` để ngăn hai tab cùng gửi request tại
-  một thời điểm; đây chỉ là lớp hỗ trợ UX.
+- `acquireActionLock` dùng `localStorage` và khóa được đặt tên theo `maSv`
+  (`registration:{maSv}`), nên 2 tab của 2 sinh viên khác nhau không chặn nhau.
+  Đây chỉ là lớp hỗ trợ UX.
 - Khi quay lại tab (`visibilitychange`/`focus`), dữ liệu được làm mới (giới hạn
   2 giây/lần).
-- Tab khác đăng xuất → phát `session-ended` → các tab còn lại chuyển về
-  `/login.html`.
 
-**d) Xử lý session hết hạn**
+**d) Xử lý xác thực hết hạn**
 
-Mọi thao tác ghi kiểm tra HTTP `401`: nếu session đã bị hủy (ví dụ tab khác
-đăng xuất), trình duyệt chuyển về `/login.html` thay vì chỉ hiện "Lỗi kết nối".
+Mọi thao tác ghi kiểm tra HTTP `401`: token hết hạn/không hợp lệ khiến tab xóa
+token và chuyển về `/login.html` thay vì chỉ hiện "Lỗi kết nối".
 
-### 7.3. Kiểm chứng
+### 7.4. Kiểm chứng
 
 ```powershell
+npm run test:auth
+# kỳ vọng: 13 test, gồm ký/xác thực token, chống sửa, token hết hạn
+
 npm run verify:tab-lock
 # kỳ vọng:
 # 1) Tab 2 lấy khóa khi tab 1 đang giữ: bị chặn (OK)
 # 2) Tab 2 chờ rồi lấy được sau khi tab 1 nhả: OK
+
 npm run test:reg
 ```
 
-Kiểm thử thủ công:
+Kiểm thử thủ công 2 tài khoản:
 
-1. Đăng nhập, mở tab A và tab B ở `/registration.html`.
-2. Tab A đăng ký một lớp → tab B tự hiện thông báo và làm mới danh sách.
-3. Bấm đăng ký ở cả hai tab gần như đồng thời → chỉ một thao tác chạy, tab kia
-   chờ rồi xử lý tiếp; không tạo đăng ký trùng.
+1. Tab A đăng nhập `sv001`, tab B đăng nhập `sv002`.
+2. Mở `/registration.html` ở cả hai tab: mỗi tab hiển thị đúng sinh viên của nó.
+3. Đăng ký/hủy ở từng tab: dữ liệu và sĩ số thay đổi đúng sinh viên.
+4. Đăng xuất tab B: tab A vẫn giữ phiên `sv001`.
+5. Trường hợp cùng tài khoản: tab A đăng ký một lớp → tab B tự hiện thông báo và
+   làm mới danh sách; bấm đăng ký gần như đồng thời ở cả hai tab thì chỉ một thao
+   tác chạy, tab kia chờ rồi xử lý tiếp; không tạo đăng ký trùng.
 
-### 7.4. Tinh chỉnh
+### 7.5. Tinh chỉnh
 
 | Biến | Ý nghĩa | Mặc định |
 |---|---|---|
+| `AUTH_TOKEN_TTL_SEC` | Thời hạn token phiên theo tab | 86400 giây (24 giờ) |
 | `GATEWAY_LOCK_TTL_MS` | TTL khóa tài khoản ở Gateway | 30000 ms |
 | `GATEWAY_LOCK_WAIT_MS` | Chờ tối đa khi tab khác đang ghi | 3000 ms |
 | `STUDENT_LOCK_TTL_MS` | TTL khóa ở tầng Node | 5000 ms |
 | `STUDENT_LOCK_WAIT_MS` | Chờ khóa ở tầng Node | 750 ms |
 | `LOCK_RETRY_MS` | Chu kỳ thử lại khóa | 40 ms |
 
-### 7.5. Lưu ý
+### 7.6. Lưu ý
 
 - `BroadcastChannel` chỉ hoạt động trong cùng trình duyệt. Hai trình duyệt khác
   nhau vẫn được bảo vệ bởi khóa Gateway; giao diện sẽ làm mới khi người dùng
@@ -399,3 +450,7 @@ Kiểm thử thủ công:
 - Khóa Gateway fail-open khi Redis chết: dữ liệu vẫn đúng nhờ unique index +
   transaction DB, nhưng trường hợp 2 tab đăng ký 2 node cùng lúc có thể lọt qua
   kiểm tra trùng lịch (đánh đổi giống các lớp bảo vệ Redis khác).
+- Token không có trạng thái phía server: đăng xuất không thu hồi token đã phát
+  hành. Token chỉ sống trong `sessionStorage` của tab và tự hết hạn theo
+  `AUTH_TOKEN_TTL_SEC`; nếu cần thu hồi tức thời phải thêm danh sách đen/phiên
+  lưu server.

@@ -21,11 +21,12 @@ Tài liệu này phản ánh đúng code và dữ liệu đang có trong repo. C
 
 ```text
 Browser (HTML/CSS/JS thuần)
-  │ HTTP + session cookie
+  │ HTTP + token phiên theo tab (Authorization: Bearer)
+  │ (cookie session chỉ còn là dự phòng cho client cũ)
   ▼
 auth-service / API Gateway (port 3000)
   ├── phục vụ frontend/
-  ├── đăng nhập, session, phân quyền ADMIN / GIANG_VIEN
+  ├── đăng nhập, token phiên theo tab, phân quyền ADMIN / GIANG_VIEN
   ├── aggregator lớp học từ 3 Node
   ├── kiểm tra điều kiện tiên quyết qua Evaluate Service
   └── router đăng ký / xác nhận / huỷ tới Node sở hữu lớp
@@ -249,7 +250,7 @@ npm start
 
 | Tiến trình | Port | Vai trò |
 |---|---:|---|
-| `auth-service` | 3000 | Gateway, session, aggregator, frontend |
+| `auth-service` | 3000 | Gateway, xác thực token/session, aggregator, frontend |
 | `registration-service` CNTT | 3001 | Node DB CNTT |
 | `registration-service` KT | 3002 | Node DB KT |
 | `registration-service` CK | 3003 | Node DB CK |
@@ -340,17 +341,24 @@ Chỉ dùng cho môi trường phát triển.
 ## 9. API
 
 Tất cả endpoint nghiệp vụ đi qua Gateway `http://localhost:3000` và yêu cầu
-session, trừ khi ghi chú khác.
+đăng nhập, trừ khi ghi chú khác. Client gửi token của tab qua header
+`Authorization: Bearer <token>`; nếu không có header, Gateway fallback cookie
+session để tương thích ngược.
 
 ### 9.1. Xác thực / tài khoản
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
-| `POST` | `/api/login` | `{ "username": "...", "password": "..." }` |
-| `POST` | `/api/logout` | Hủy session |
+| `POST` | `/api/login` | `{ "username": "...", "password": "..." }`; trả `token` + `user` |
+| `POST` | `/api/logout` | Đăng xuất tab hiện tại (client xóa token; không phá tab khác) |
 | `GET` | `/api/me` | Tài khoản hiện tại |
 | `GET` | `/api/accounts` | Danh sách tài khoản (ADMIN) |
 | `GET` | `/api/khoa` | Danh sách khoa |
+
+**Phiên theo tab:** mỗi tab lưu token riêng trong `sessionStorage` và gửi qua
+header `Authorization`. Vì vậy có thể đăng nhập 2 sinh viên khác nhau ở 2 tab
+mà không ghi đè nhau. Token ký HMAC-SHA256 bằng `SESSION_SECRET`, hết hạn sau
+`AUTH_TOKEN_TTL_SEC` giây (mặc định 24 giờ).
 
 ### 9.2. Đăng ký học phần (Gateway)
 
@@ -487,7 +495,7 @@ curl http://localhost:3005/health
 
 | Hiện tượng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
-| `401` khi gọi API | Chưa đăng nhập / session hết hạn | Đăng nhập lại |
+| `401` khi gọi API | Chưa đăng nhập / token hết hạn hoặc không hợp lệ | Đăng nhập lại; tab tự xóa token và về trang đăng nhập |
 | `403` khi đăng ký | Tài khoản không phải sinh viên | Dùng tài khoản `SINH_VIEN` |
 | `409 CLASS_FULL` | Lớp hết chỗ (Redis hoặc DB) | Chọn lớp khác |
 | `409 ALREADY_HELD` | Đã giữ chỗ lớp này | Xác nhận hoặc hủy lớp cũ |
