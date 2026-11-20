@@ -1,7 +1,9 @@
 const { Pool } = require('pg');
 
+const sslEnabled = String(process.env.PG_SSL || 'true').toLowerCase() !== 'false';
+
 const pgOptions = {
-    ssl: { rejectUnauthorized: false },
+    ...(sslEnabled ? { ssl: { rejectUnauthorized: false } } : {}),
     max: Number(process.env.PG_POOL_MAX || 10),
     idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
     connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),

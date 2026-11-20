@@ -44,7 +44,14 @@
     "replay:dlq": "node scripts/replay-dlq.js",
     "fix:slots": "node scripts/fix-slots.js",
     "fix:slots:apply": "node scripts/fix-slots.js --apply",
-    "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js"
+    "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f",
+    "test:docker:up": "docker compose -f docker-compose.test.yml up --build -d",
+    "test:docker:down": "docker compose -f docker-compose.test.yml down -v",
+    "test:docker:integration": "powershell -ExecutionPolicy Bypass -File scripts/test-integration.ps1",
+    "test:docker:crash": "powershell -File scripts/test-node-crash.ps1"
   },
   "keywords": [
     "microservices",

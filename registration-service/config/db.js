@@ -12,10 +12,12 @@ for (const p of candidateModules) {
 
 const { Pool } = require('pg');
 
+const sslEnabled = String(process.env.PG_SSL || 'true').toLowerCase() !== 'false';
+
 // Giới hạn pool để tránh "connection storm" lên Neon khi traffic tăng vọt.
 // Neon của mỗi node chỉ nên nhận một số kết nối nhất định từ mỗi process.
 const pgOpts = {
-    ssl: { rejectUnauthorized: false },
+    ...(sslEnabled ? { ssl: { rejectUnauthorized: false } } : {}),
     max: Number(process.env.PG_POOL_MAX || 10),
     idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
     connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),

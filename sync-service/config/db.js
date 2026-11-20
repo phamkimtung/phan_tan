@@ -11,8 +11,10 @@ function resolvePoolMax(env = process.env) {
     return Number.isFinite(value) && value > 0 ? value : 5;
 }
 
+const sslEnabled = String(process.env.PG_SSL || 'true').toLowerCase() !== 'false';
+
 const pgOpts = {
-    ssl: { rejectUnauthorized: false },
+    ...(sslEnabled ? { ssl: { rejectUnauthorized: false } } : {}),
     max: resolvePoolMax(),
     idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
     connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),
