@@ -71,6 +71,8 @@ Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **k
 | `registration-service/lib/outboxPayload.js` | Payload outbox dùng chung |
 | `registration-service/services/holdExpiry.js` | Job tự hủy hold `PENDING` quá hạn |
 | `registration-service/services/outboxPublisher.js` | Quét outbox, publish Kafka |
+| `registration-service/services/outboxCleanup.js` | Dọn event outbox `SENT` quá hạn theo batch |
+| `registration-service/migrations/005_outbox_cleanup_index.sql` | Index cleanup outbox + backfill theo `ma_gd` |
 | `registration-service/services/slotReconciler.js` | Đối soát bộ đếm Redis với DB |
 | `registration-service/migrations/002_concurrency_safety.sql` | Unique index + trigger biên sĩ số |
 | `registration-service/migrations/003_lost_update_deadlock.sql` | `version`, trigger suy ra sĩ số, index |
@@ -80,9 +82,17 @@ Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **k
 | `evaluate-service/` | Chấm điểm + kiểm tra tiên quyết |
 | `evaluate-service/services/gradeService.js` | Roster, lưu điểm, ngưỡng đạt 4.0 |
 | `evaluate-service/services/prerequisiteService.js` | Logic `TIEN_QUYET` / `SONG_HANH`, check đơn + batch |
+| `evaluate-service/services/prerequisiteCache.js` | Cache catalog + điểm SV (L1 RAM/L2 Redis), single-flight, invalidate khi chấm điểm |
 | `sync-service/` | Kafka consumer, dedupe, upsert read-model |
 | `sync-service/services/registrationProjection.js` | Chuẩn hóa event + upsert idempotent |
-| `sync-service/services/syncConsumer.js` | Retry, commit offset sau DB commit |
+| `sync-service/services/syncConsumer.js` | Retry, DLQ, commit offset sau DB commit |
+| `sync-service/services/dlq.js` | Publish `<topic>.dlq` + ghi `dead_letter_event` |
+| `sync-service/migrations/002_dlq.sql` | Bảng DLQ + view `dlq_stats` |
+| `sync-service/migrations/003_prereq_read_index.sql` | Covering index đọc điểm tiên quyết |
+| `scripts/audit-drift.js` | Đối soát Node DB ↔ Shared DB (chỉ đọc) |
+| `scripts/backfill-shared.js` | Backfill idempotent Node DB → Shared DB |
+| `scripts/cleanup-outbox.js` | Dọn outbox thủ công/cron |
+| `scripts/replay-dlq.js` | Phát lại event DLQ |
 | `shared/redis.js` | Redis client dùng chung, timeout, fail-open |
 | `shared/lock.js` | Khóa `SET NX PX`, chờ ngắn, mở khóa bằng Lua |
 | `shared/runtime.js` | Process guard, HTTP safety, `asyncHandler`, deadline, probe |
@@ -140,6 +150,14 @@ Các biến chính:
 | `HOLD_EXPIRY_BATCH_SIZE` | Số hold tối đa mỗi vòng quét; mặc định `100` |
 | `READ_CACHE_TTL_SEC` | TTL cache đọc; mặc định `2` giây |
 | `CLASS_META_TTL_SEC` | TTL cache metadata lớp ở Gateway; mặc định `30` |
+| `PERIOD_CACHE_TTL_SEC`, `COURSES_CACHE_TTL_SEC` | TTL cache đợt đăng ký / danh mục môn ở Gateway; mặc định `30` / `60` |
+| `MY_CLASSES_SYNC_TTL_SEC` | Chế độ sync/dual: giãn cách ghi read-model `my-classes`; mặc định `10` |
+| `PREREQ_CACHE_ENABLED` | Bật cache tiên quyết ở Evaluate; mặc định `true` |
+| `PREREQ_CATALOG_TTL_SEC` | TTL cache quy tắc tiên quyết; mặc định `300` |
+| `PREREQ_STUDENT_TTL_SEC` | TTL cache điểm của một SV; mặc định `60` |
+| `PREREQ_CACHE_STALE_IF_ERROR_SEC` | Dùng cache cũ khi Shared DB lỗi; mặc định `300` (`0` = tắt) |
+| `PREREQ_CACHE_MAX_ENTRIES` | Trần số entry L1 trong Evaluate; mặc định `20000` |
+| `PREREQ_CACHE_LOAD_CONCURRENCY` | Số query Shared DB đồng thời khi cache lạnh; mặc định `10` |
 | `STUDENT_LOCK_TTL_MS`, `STUDENT_LOCK_WAIT_MS` | Khóa theo SV tại Node |
 | `GATEWAY_LOCK_TTL_MS`, `GATEWAY_LOCK_WAIT_MS` | Khóa theo tài khoản tại Gateway |
 | `LOCK_RETRY_MS` | Chu kỳ thử lại khóa; mặc định `40` ms |
@@ -163,6 +181,7 @@ Các biến chính:
 | `HTTP_HEADERS_TIMEOUT_MS` | Timeout nhận header; `.env.example` đặt `66000` |
 | `HTTP_KEEP_ALIVE_TIMEOUT_MS` | Giữ kết nối keep-alive; mặc định `65000` |
 | `PG_POOL_MAX` | Số kết nối tối đa **mỗi pool**; mặc định `10` (một process có thể có nhiều pool) |
+| `PG_POOL_MAX_SYNC` | Override riêng cho Sync Service; mặc định `5`, fallback về `PG_POOL_MAX` nếu không đặt |
 | `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS` | Timeout kết nối/nhàn rỗi |
 | `PG_STATEMENT_TIMEOUT_MS`, `PG_QUERY_TIMEOUT_MS` | Timeout câu lệnh/truy vấn |
 | `DB_LOCK_TIMEOUT_MS` | Chờ khóa transaction; mặc định `3000` |
@@ -187,6 +206,11 @@ Các biến chính:
 | `KAFKA_FROM_BEGINNING` | Đọc từ đầu topic khi khởi động |
 | `OUTBOX_POLL_INTERVAL_MS` | Chu kỳ quét outbox; mặc định `2000` |
 | `OUTBOX_BATCH_SIZE` | Số event mỗi batch; mặc định `50` |
+| `OUTBOX_CLEANUP_ENABLED` | Bật/tắt dọn outbox `SENT`; mặc định `true` |
+| `OUTBOX_RETENTION_DAYS` | Giữ event `SENT` bao nhiêu ngày; mặc định `7` |
+| `OUTBOX_CLEANUP_INTERVAL_MS` | Chu kỳ dọn outbox; mặc định `21600000` (6 giờ) |
+| `OUTBOX_CLEANUP_BATCH_SIZE`, `OUTBOX_CLEANUP_MAX_BATCHES` | Giới hạn batch mỗi vòng dọn |
+| `KAFKA_DLQ_TOPIC_SUFFIX` | Hậu tố topic DLQ; mặc định `.dlq` |
 | `SHARED_SYNC_MODE` | `kafka`, `sync` hoặc `dual` |
 | `SYNC_MAX_RETRIES`, `SYNC_RETRY_BASE_MS`, `SYNC_RESTART_DELAY_MS` | Retry/restart consumer |
 
@@ -214,7 +238,8 @@ hoặc Git. Các script npm tự gán `NODE_NAME`/`PORT` cho 3 Node, nên các b
    ```
 
    `migrate:reg` áp dụng `002_concurrency_safety.sql`,
-   `003_lost_update_deadlock.sql` và `004_hold_expiry.sql` trên cả 3 Node. Nếu
+   `003_lost_update_deadlock.sql`, `004_hold_expiry.sql` và
+   `005_outbox_cleanup_index.sql` trên cả 3 Node. Nếu
    phát hiện đăng ký trùng, chạy `npm run audit:slots`, `npm run fix:slots`
    (dry-run), `npm run fix:slots:apply` rồi `npm run migrate:reg` lại. Migration
    004 backfill `han_giu_cho` cho PENDING cũ và thêm trigger/index cho job hủy
@@ -272,6 +297,10 @@ Các script chính:
 | `npm run seed` | Dữ liệu mẫu Shared DB |
 | `npm run init:reg-db` | Dữ liệu mẫu 3 Node |
 | `npm run audit:slots` | Audit trùng/oversell/lệch sĩ số (chỉ đọc) |
+| `npm run audit:drift` | Đối soát Node DB ↔ Shared DB (chỉ đọc, exit 1 nếu lệch) |
+| `npm run backfill:shared` | Backfill Node DB → Shared DB (idempotent; `--dry-run`) |
+| `npm run cleanup:outbox` | Dọn outbox `SENT` quá hạn (mặc định 7 ngày) |
+| `npm run replay:dlq` | Phát lại event DLQ về topic nguồn |
 | `npm run audit:concurrency` | Audit `version`, trigger, sĩ số (chỉ đọc) |
 | `npm run audit:prereq` | Audit tiên quyết/kết quả học tập (chỉ đọc) |
 | `npm run fix:slots` / `fix:slots:apply` | Sửa dữ liệu slot (dry-run / ghi thật) |
@@ -289,7 +318,9 @@ Các script chính:
 2. `POST /api/registration/register`:
    - Gateway chặn sớm nếu Redis báo hết chỗ.
    - Gateway đọc `my-classes` từ cả 3 Node; thiếu một Node → `503`, không ghi.
-   - Gateway lấy đúng lớp đích, gọi Evaluate kiểm tra tiên quyết.
+   - Gateway lấy đúng lớp đích, gọi Evaluate kiểm tra tiên quyết. Evaluate
+     đọc từ cache read-model (L1 RAM + L2 Redis); Shared DB chỉ bị gọi khi
+     cache miss/hết hạn.
    - Gateway kiểm tra trùng lịch, rồi gọi Node sở hữu lớp.
    - Node giữ slot Redis (nếu có), mở transaction DB, dọn hold quá hạn của SV,
      `INSERT` đăng ký `PENDING` kèm `han_giu_cho = now + HOLD_TTL_MINUTES` +
@@ -301,7 +332,8 @@ Các script chính:
      job chưa kịp chạy.
 4. `POST /api/registration/confirm-all`:
    - Đọc tất cả lớp `PENDING` từ 3 Node; thiếu Node → `503`, không xác nhận.
-   - Kiểm tra lại tiên quyết cho từng lớp `PENDING`.
+   - Kiểm tra lại tiên quyết cho tất cả lớp `PENDING` bằng **một** lần
+     `check-batch` (không gọi tuần tự từng môn).
    - Gọi `confirm-batch` trên từng Node; Node chỉ chuyển `PENDING → CONFIRMED`
      khi còn hạn, ghi outbox `COURSE_REGISTERED`. Hold quá hạn bị hủy và trả
      `409 HOLD_EXPIRED` (hoặc xác nhận một phần kèm `ma_lop_het_han`).
@@ -318,6 +350,37 @@ Các script chính:
 
 Node ghi outbox trong cùng transaction nghiệp vụ. Nếu chưa cấu hình Kafka, đặt
 `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB.
+
+### Giảm tải Shared DB khi kiểm tra tiên quyết
+
+Trước đây mỗi lần UI tải trang, đăng ký hay xác nhận đều chạy query
+`dieu_kien_tien_quyet` + `LATERAL ket_qua_hoc_tap` trên Shared DB. Trong mùa
+đăng ký, cùng một sinh viên bị hỏi lại rất nhiều lần nên Shared DB quá tải.
+
+Cách xử lý hiện tại:
+
+- **Cache read-model trong Evaluate** (`prerequisiteCache.js`):
+  - Catalog quy tắc tiên quyết: TTL `PREREQ_CATALOG_TTL_SEC` (mặc định 300s).
+  - Điểm của từng SV: TTL `PREREQ_STUDENT_TTL_SEC` (mặc định 60s).
+  - L1 RAM trong process + L2 Redis dùng chung giữa nhiều instance.
+  - Single-flight: nhiều request cùng miss một key chỉ chạy **một** query DB.
+  - Bulkhead `PREREQ_CACHE_LOAD_CONCURRENCY` giới hạn số query Shared DB đồng
+    thời khi cache còn lạnh, tránh đè sập pool.
+- **Invalidate tức thì khi chấm điểm**: `saveGrade` gọi `invalidateStudent`,
+  xóa L1 + L2 của SV đó. Các instance khác tự hết hạn L1 trong TTL ngắn.
+- **`confirm-all` dùng một lần `check-batch`** thay vì N lần check tuần tự.
+- **Gateway cache catalog**: đợt đăng ký (`PERIOD_CACHE_TTL_SEC`) và danh mục
+  môn (`COURSES_CACHE_TTL_SEC`) trong Redis; chế độ `sync`/`dual` chỉ ghi lại
+  read-model `my-classes` tối đa mỗi `MY_CLASSES_SYNC_TTL_SEC` giây.
+- **Index covering** `idx_kq_sv_mon_cover` trên `ket_qua_hoc_tap(ma_sv, ma_mon)`
+  giúp truy vấn điểm dùng index-only scan (migration `003_prereq_read_index.sql`).
+- **Fail-safe**: Shared DB lỗi thì dùng bản cache cũ tối đa
+  `PREREQ_CACHE_STALE_IF_ERROR_SEC` giây để mùa đăng ký không sập; quá hạn đó
+  vẫn fail-closed. Redis lỗi chỉ làm mất L2, logic vẫn chạy qua L1/DB.
+
+Khi cần kiểm tra logic trực tiếp với DB, đặt `PREREQ_CACHE_ENABLED=false`.
+Trạng thái cache được trả trong `GET /health` của Evaluate
+(`prerequisiteCache`).
 
 ### Chống oversell và nghẽn DB
 
@@ -402,6 +465,9 @@ mật khẩu seed ban đầu là `123456`. Chỉ dùng ở môi trường phát 
 | `429 ACCOUNT_BUSY` | Tab/trình duyệt khác đang ghi cùng tài khoản |
 | `503 SERVICE_BUSY` / `OVERLOADED` | Bulkhead/admission; kiểm tra `breakers`, `inflight` |
 | Không đồng bộ NeonDB | `GET :3005/health`, consumer group, `processed_event`, outbox |
+| Event hỏng chặn partition | `GET :3005/dlq/stats`, topic `<topic>.dlq`, bảng `dead_letter_event` |
+| Shared DB lệch Node DB | `npm run audit:drift`, rồi `npm run backfill:shared -- --dry-run` |
+| Outbox phình to | `npm run cleanup:outbox -- --dry-run`, `OUTBOX_RETENTION_DAYS` |
 | Outbox luôn `PENDING` | `KAFKA_*`, `ca.pem`, log `[Outbox]`, `GET :3001/health` |
 | Không có event Kafka | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_CA_CERT_PATH` |
 | Muốn tắt đồng bộ bất đồng bộ | Đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB |

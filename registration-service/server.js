@@ -27,7 +27,7 @@ if (fs.existsSync(serviceEnvPath)) {
 }
 
 const express = require('express');
-const { pools } = require('./config/db');
+const { pool, NODE_NAME } = require('./config/db');
 const registrationRoutes = require('./routes/registrationRoutes');
 const { isKafkaEnabled, topicForNode, disconnectProducer } = require('./config/kafka');
 const { startOutboxPublisher, stopOutboxPublisher } = require('./services/outboxPublisher');
@@ -81,19 +81,18 @@ app.get('/health/live', (req, res) => {
 });
 
 app.get('/health', asyncHandler(async (req, res) => {
-    // Dò song song + hạn cứng: DB treo không được làm health treo theo.
+    // Chỉ probe DB của chính node này. Process node không sở hữu Shared DB
+    // hay DB của khoa khác, nên probe thêm chỉ tạo kết nối thừa lên Neon và
+    // báo sai tình trạng của node (vd DB khoa khác chết cũng làm health đỏ).
     const probeMs = Math.max(300, Number(process.env.HEALTH_PROBE_TIMEOUT_MS || 1500));
-    const entries = await Promise.all(Object.entries(pools).map(async ([name, pool]) => [
-        name,
-        pool ? await probeWithTimeout(() => pool.query('SELECT 1'), probeMs) : 'not configured',
-    ]));
-    const dbStatus = Object.fromEntries(entries);
+    const dbStatus = pool
+        ? await probeWithTimeout(() => pool.query('SELECT 1'), probeMs)
+        : 'not configured';
 
     let outboxPending = null;
-    const nodePool = pools[(process.env.NODE_NAME || 'CNTT').toLowerCase()];
-    if (nodePool) {
+    if (pool) {
         const probeResult = await probeWithTimeout(async () => {
-            const result = await nodePool.query(
+            const result = await pool.query(
                 `SELECT COUNT(*)::int AS pending FROM outbox_event WHERE trang_thai = 'PENDING'`
             );
             outboxPending = result.rows[0].pending;
@@ -105,8 +104,8 @@ app.get('/health', asyncHandler(async (req, res) => {
         service: 'Course Registration Microservice',
         status: 'UP',
         port: process.env.PORT || 3001,
-        node: (process.env.NODE_NAME || 'CNTT').toUpperCase(),
-        databases: dbStatus,
+        node: NODE_NAME,
+        databases: { [NODE_NAME]: dbStatus },
         kafka: {
             enabled: isKafkaEnabled(),
             topic: topicForNode(process.env.NODE_NAME || 'CNTT'),

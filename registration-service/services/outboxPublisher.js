@@ -5,11 +5,19 @@
 // - Nếu Kafka lỗi, transaction rollback => event vẫn PENDING và được thử lại.
 const { pool, NODE_NAME } = require('../config/db');
 const { isKafkaEnabled, publishEvent, topicForNode } = require('../config/kafka');
+const { cleanupOutbox } = require('./outboxCleanup');
 
 const POLL_INTERVAL_MS = Math.max(500, Number(process.env.OUTBOX_POLL_INTERVAL_MS || 2000));
 const BATCH_SIZE = Math.max(1, Number(process.env.OUTBOX_BATCH_SIZE || 50));
+const CLEANUP_ENABLED = String(process.env.OUTBOX_CLEANUP_ENABLED || 'true').toLowerCase() !== 'false';
+const CLEANUP_INTERVAL_MS = Math.max(
+    60000,
+    Number(process.env.OUTBOX_CLEANUP_INTERVAL_MS || 6 * 60 * 60 * 1000)
+);
 
 let timer = null;
+let cleanupTimer = null;
+let cleaning = false;
 let stopped = false;
 let running = false;
 
@@ -112,14 +120,48 @@ function scheduleNext() {
     if (typeof timer.unref === 'function') timer.unref();
 }
 
-function startOutboxPublisher() {
-    if (stopped) return;
-    if (!isKafkaEnabled()) {
-        console.warn(`[Outbox] ${NODE_NAME}: Kafka chưa cấu hình, outbox sẽ giữ PENDING (không mất dữ liệu).`);
+async function runCleanup() {
+    if (stopped || cleaning || !pool || !CLEANUP_ENABLED) return;
+    cleaning = true;
+    try {
+        await cleanupOutbox(pool);
+    } catch (err) {
+        console.error(`[OutboxCleanup] ${NODE_NAME}: dọn outbox lỗi, sẽ thử lại:`, err.message);
+    } finally {
+        cleaning = false;
+    }
+}
+
+function startCleanupLoop() {
+    if (stopped || !CLEANUP_ENABLED) {
+        if (!CLEANUP_ENABLED) {
+            console.log(`[OutboxCleanup] ${NODE_NAME}: OUTBOX_CLEANUP_ENABLED=false, bỏ qua.`);
+        }
         return;
     }
+
+    // Chạy ngay một lần lúc khởi động rồi lặp theo chu kỳ.
+    runCleanup();
+    cleanupTimer = setInterval(() => {
+        runCleanup();
+    }, CLEANUP_INTERVAL_MS);
+    if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
+    console.log(
+        `[OutboxCleanup] ${NODE_NAME}: dọn event SENT mỗi ${CLEANUP_INTERVAL_MS}ms `
+        + `(giữ ${process.env.OUTBOX_RETENTION_DAYS || 7} ngày).`
+    );
+}
+
+function startOutboxPublisher() {
+    if (stopped) return;
     if (!pool) {
         console.warn(`[Outbox] ${NODE_NAME}: chưa có Node DB, bỏ qua Outbox Publisher.`);
+        return;
+    }
+    // Cleanup chạy độc lập với Kafka: event SENT cũ vẫn nên được dọn.
+    startCleanupLoop();
+    if (!isKafkaEnabled()) {
+        console.warn(`[Outbox] ${NODE_NAME}: Kafka chưa cấu hình, outbox sẽ giữ PENDING (không mất dữ liệu).`);
         return;
     }
     console.log(`[Outbox] ${NODE_NAME}: bắt đầu quét outbox mỗi ${POLL_INTERVAL_MS}ms (batch ${BATCH_SIZE}).`);
@@ -130,6 +172,8 @@ async function stopOutboxPublisher() {
     stopped = true;
     if (timer) clearTimeout(timer);
     timer = null;
+    if (cleanupTimer) clearInterval(cleanupTimer);
+    cleanupTimer = null;
     // Chờ batch hiện tại (nếu có) kết thúc tối đa ~5s.
     for (let i = 0; i < 50 && running; i += 1) {
         await new Promise(resolve => setTimeout(resolve, 100));

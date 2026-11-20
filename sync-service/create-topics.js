@@ -1,6 +1,6 @@
 // sync-service/create-topics.js
-// Tạo các topic node-*-events với số partition mặc định.
-const { createAdmin, getSyncTopics, isKafkaEnabled } = require('./config/kafka');
+// Tạo các topic node-*-events và topic DLQ tương ứng (<topic>.dlq).
+const { createAdmin, getAllSyncTopics, isKafkaEnabled } = require('./config/kafka');
 
 async function main() {
     if (!isKafkaEnabled()) {
@@ -10,7 +10,7 @@ async function main() {
     const admin = createAdmin();
     await admin.connect();
 
-    const topics = getSyncTopics();
+    const topics = getAllSyncTopics();
     const numPartitions = Number(process.env.KAFKA_TOPIC_PARTITIONS || 3);
     const replicationFactor = Number(process.env.KAFKA_TOPIC_REPLICATION_FACTOR || 1);
 

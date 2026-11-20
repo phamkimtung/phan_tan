@@ -25,7 +25,7 @@ trực tiếp ra Internet.
 | `GET` | `/api/evaluate/grades` | Roster lớp đã xác nhận + điểm hiện có |
 | `POST` | `/api/evaluate/grades` | Lưu/sửa điểm |
 | `POST` | `/api/evaluate/prerequisites/check` | Kiểm tra **một** môn |
-| `POST` | `/api/evaluate/prerequisites/check-batch` | Kiểm tra **nhiều** môn trong một query |
+| `POST` | `/api/evaluate/prerequisites/check-batch` | Kiểm tra **nhiều** môn trong một lần (cache-backed) |
 
 ### 2.1. `POST /api/evaluate/prerequisites/check`
 
@@ -154,7 +154,23 @@ Các hàm chính trong `services/prerequisiteService.js`:
 | `describeRequirement` | Trả chi tiết cho UI |
 | `formatPrerequisiteError` | Tạo thông báo lỗi tiếng Việt |
 | `checkPrerequisites` | Kiểm tra một môn |
-| `checkPrerequisitesBatch` | Kiểm tra nhiều môn bằng một query |
+| `checkPrerequisitesBatch` | Kiểm tra nhiều môn trong một lần nạp catalog + điểm |
+
+### Cache tiên quyết
+
+`services/prerequisiteCache.js` là read-model cache cho mùa đăng ký:
+
+- `catalog` = toàn bộ `dieu_kien_tien_quyet` + tên môn, TTL
+  `PREREQ_CATALOG_TTL_SEC` (mặc định 300 giây).
+- `grades:<ma_sv>` = điểm đã đạt của một sinh viên, TTL
+  `PREREQ_STUDENT_TTL_SEC` (mặc định 60 giây).
+- L1 RAM trong process + L2 Redis (`prereq:v1:*`), single-flight khi cache miss.
+- Bulkhead `PREREQ_CACHE_LOAD_CONCURRENCY` (mặc định 10) giới hạn query đồng
+  thời khi cache lạnh.
+- `saveGrade` gọi `invalidateStudent()` để điểm mới có hiệu lực ngay.
+- Shared DB lỗi → phục vụ bản cache cũ trong
+  `PREREQ_CACHE_STALE_IF_ERROR_SEC`; hết hạn mới fail-closed.
+- `GET /health` trả `prerequisiteCache` (hit/miss/load, TTL, số entry).
 
 ## 4. Dữ liệu
 
@@ -196,6 +212,15 @@ SHUTDOWN_TIMEOUT_MS=10000
 HTTP_REQUEST_TIMEOUT_MS=25000
 HTTP_HEADERS_TIMEOUT_MS=66000
 
+# Cache tiên quyết (L1 RAM + L2 Redis). Redis không bắt buộc.
+UPSTASH_REDIS_URL=rediss://...
+PREREQ_CACHE_ENABLED=true
+PREREQ_CATALOG_TTL_SEC=300
+PREREQ_STUDENT_TTL_SEC=60
+PREREQ_CACHE_STALE_IF_ERROR_SEC=300
+PREREQ_CACHE_MAX_ENTRIES=20000
+PREREQ_CACHE_LOAD_CONCURRENCY=10
+
 PG_POOL_MAX=10
 PG_CONNECT_TIMEOUT_MS=5000
 PG_STATEMENT_TIMEOUT_MS=15000
@@ -207,7 +232,7 @@ PG_QUERY_TIMEOUT_MS=15000
 Từ thư mục gốc:
 
 ```powershell
-npm run test:evaluate    # 12 test: logic, batch, chấm điểm
+npm run test:evaluate    # 14 test: logic, batch, cache/invalidate, chấm điểm
 npm run audit:prereq     # audit dữ liệu thật trên Neon (chỉ đọc)
 ```
 
@@ -220,6 +245,7 @@ DB thật (dùng mock pool).
   khi gọi.
 - Khi một Node DB lỗi, các endpoint cần dữ liệu Node đó trả lỗi; Gateway sẽ
   fail-closed cho luồng đăng ký.
-- Khi Shared DB lỗi/timeout, kiểm tra tiên quyết thất bại → Gateway không cho
-  đăng ký (thà từ chối còn hơn ghi sai).
+- Khi Shared DB lỗi/timeout, Evaluate dùng bản cache cũ trong tối đa
+  `PREREQ_CACHE_STALE_IF_ERROR_SEC`; quá hạn đó mới thất bại → Gateway không
+  cho đăng ký (thà từ chối còn hơn ghi sai). Redis lỗi chỉ mất L2.
 - Mọi lỗi route async được middleware lỗi trả JSON, không làm sập process.
