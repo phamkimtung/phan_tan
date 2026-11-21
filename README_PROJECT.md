@@ -702,5 +702,8 @@ không còn uncaught exception. Unit test cuối cùng: `test:auth` **19/19**,
 | 7 | Sửa crash `TypeError: release is not a function` khi Express emit cả `finish` lẫn `close`: chỉ resolve gate idempotency đúng 1 lần | `registration-service/middleware/idempotency.js`, README mục 12.5 |
 | 8 | Bổ sung báo cáo kiểm chứng runtime (readiness, load balancing, failover, idempotency, queue) và lịch sử thay đổi | `README_PROJECT.md` mục 12, mục 13 |
 
-**Trạng thái:** các thay đổi trên **chưa được commit/push**. Migration vẫn phải chạy
-1 lần trước khi start (`npm run migrate:shared`, `npm run migrate:reg`).
+**Trạng thái:** các thay đổi trên đã được commit và push lên nhánh `theanh`
+(`git push origin theanh`). Nhánh `main` trên remote chưa nhận thay đổi này vì có
+2 commit mới từ đồng nghiệp; nếu cần push `main`, phải rebase/gộp trước (xem phân
+tích xung đột tại `auth-service/server.js`). Migration vẫn phải chạy 1 lần trước
+khi start (`npm run migrate:shared`, `npm run migrate:reg`).
