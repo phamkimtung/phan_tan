@@ -22,7 +22,11 @@ const cache = require('../lib/classCache');
 
 const SWEEP_INTERVAL_MS = Math.max(1000, Number(process.env.HOLD_EXPIRY_SWEEP_INTERVAL_MS || 15000));
 const BATCH_SIZE = Math.max(1, Number(process.env.HOLD_EXPIRY_BATCH_SIZE || 100));
-const ENABLED = String(process.env.HOLD_EXPIRY_ENABLED || 'true').toLowerCase() !== 'false';
+// BACKGROUND_JOBS_ENABLED là công tắc master: chỉ 1 instance trong cụm được
+// phép chạy job nền. HOLD_EXPIRY_ENABLED vẫn giữ riêng để tắt từng job.
+const MASTER_ENABLED = String(process.env.BACKGROUND_JOBS_ENABLED || 'true').toLowerCase() !== 'false';
+const ENABLED = MASTER_ENABLED
+    && String(process.env.HOLD_EXPIRY_ENABLED || 'true').toLowerCase() !== 'false';
 
 let timer = null;
 let running = false;

@@ -8,6 +8,8 @@ const { isKafkaEnabled, publishEvent, topicForNode } = require('../config/kafka'
 
 const POLL_INTERVAL_MS = Math.max(500, Number(process.env.OUTBOX_POLL_INTERVAL_MS || 2000));
 const BATCH_SIZE = Math.max(1, Number(process.env.OUTBOX_BATCH_SIZE || 50));
+// Chỉ instance leader được publish outbox; các instance phụ giữ event PENDING.
+const ENABLED = String(process.env.BACKGROUND_JOBS_ENABLED || 'true').toLowerCase() !== 'false';
 
 let timer = null;
 let stopped = false;
@@ -114,6 +116,10 @@ function scheduleNext() {
 
 function startOutboxPublisher() {
     if (stopped) return;
+    if (!ENABLED) {
+        console.warn(`[Outbox] ${NODE_NAME}: đang tắt (BACKGROUND_JOBS_ENABLED=false).`);
+        return;
+    }
     if (!isKafkaEnabled()) {
         console.warn(`[Outbox] ${NODE_NAME}: Kafka chưa cấu hình, outbox sẽ giữ PENDING (không mất dữ liệu).`);
         return;

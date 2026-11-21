@@ -246,3 +246,220 @@ test('bulkhead: quá số lời gọi đồng thời thì trả SERVICE_BUSY nga
         await upstream.close();
     }
 });
+
+test('failover: primary thành công thì KHÔNG gọi secondary', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const reply = (name) => (req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: name }));
+    };
+    const primary = await listen((req, res) => { primaryCalls += 1; reply('primary')(req, res); });
+    const secondary = await listen((req, res) => { secondaryCalls += 1; reply('secondary')(req, res); });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 200,
+        });
+        assert.deepEqual(await client.callNode('CNTT', '/x'), { from: 'primary' });
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 0);
+        assert.ok(client.snapshot()['node:CNTT:0']);
+        assert.ok(client.snapshot()['node:CNTT:1']);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});
+
+test('failover: primary lỗi 5xx thì chuyển sang secondary cho GET', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const primary = await listen((req, res) => {
+        primaryCalls += 1;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'boom' }));
+    });
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 200,
+            breaker: { failureThreshold: 5, openMs: 1000, halfOpenMax: 1 },
+        });
+        assert.deepEqual(await client.callNode('CNTT', '/x'), { from: 'secondary' });
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 1);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});
+
+test('failover: POST với lỗi mơ hồ (5xx) KHÔNG thử endpoint khác', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const primary = await listen((req, res) => {
+        primaryCalls += 1;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'boom' }));
+    });
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 200,
+        });
+        await assert.rejects(
+            () => client.callNode('CNTT', '/x', { method: 'POST', body: '{}' }),
+            err => err.status === 500,
+        );
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 0);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});
+
+test('failover: POST có idempotency key thì retry cả khi primary trả 5xx', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const primary = await listen((req, res) => {
+        primaryCalls += 1;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'boom' }));
+    });
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 200,
+        });
+        const result = await client.callNode('CNTT', '/api/registration/register', {
+            method: 'POST',
+            body: '{}',
+            headers: { 'x-idempotency-key': 'idem-123' },
+        });
+        assert.deepEqual(result, { from: 'secondary' });
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 1);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});
+
+test('failover: POST có idempotency key thì retry cả khi primary timeout', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const primary = await listen(() => { primaryCalls += 1; /* treo */ });
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 120,
+        });
+        const result = await client.callNode('CNTT', '/api/registration/register', {
+            method: 'POST',
+            body: '{}',
+            headers: { 'x-idempotency-key': 'idem-456' },
+        });
+        assert.deepEqual(result, { from: 'secondary' });
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 1);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});
+
+test('failover: POST khi primary chết hẳn vẫn chuyển sang secondary', async () => {
+    const dead = await listen(() => {});
+    const deadUrl = dead.url;
+    await dead.close();
+
+    let secondaryCalls = 0;
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [deadUrl, secondary.url] },
+            readTimeoutMs: 200,
+            writeTimeoutMs: 200,
+        });
+        assert.deepEqual(
+            await client.callNode('CNTT', '/api/registration/register', { method: 'POST', body: '{}' }),
+            { from: 'secondary' },
+        );
+        assert.equal(secondaryCalls, 1);
+    } finally {
+        await secondary.close();
+    }
+});
+
+test('load balancing: chọn endpoint đang có ít request đang bay nhất', async () => {
+    let primaryCalls = 0;
+    let secondaryCalls = 0;
+    const primary = await listen(async (req, res) => {
+        primaryCalls += 1;
+        await new Promise(resolve => setTimeout(resolve, 250));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'primary' }));
+    });
+    const secondary = await listen((req, res) => {
+        secondaryCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ from: 'secondary' }));
+    });
+
+    try {
+        const client = createNodeClient({
+            nodes: { CNTT: [primary.url, secondary.url] },
+            readTimeoutMs: 1000,
+            writeTimeoutMs: 1000,
+        });
+        await Promise.all([
+            client.callNode('CNTT', '/x'),
+            (async () => {
+                await new Promise(resolve => setTimeout(resolve, 40));
+                return client.callNode('CNTT', '/x');
+            })(),
+        ]);
+        assert.equal(primaryCalls, 1);
+        assert.equal(secondaryCalls, 1);
+    } finally {
+        await primary.close();
+        await secondary.close();
+    }
+});

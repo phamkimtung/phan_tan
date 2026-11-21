@@ -4,16 +4,22 @@ const fs = require('fs');
 const path = require('path');
 const { sharedPool } = require('./config/db');
 
-const MIGRATION_FILE = path.join(__dirname, 'migrations', '001_shared_sync.sql');
+const MIGRATION_FILES = [
+    '001_shared_sync.sql',
+    '003_registration_request.sql',
+];
 
 async function migrate() {
     if (!sharedPool) {
         throw new Error('Thiếu SHARED_DB_URL trong .env.');
     }
 
-    const sql = fs.readFileSync(MIGRATION_FILE, 'utf8');
-    console.log(`[Migrate] Đang chạy ${path.basename(MIGRATION_FILE)} trên Shared DB...`);
-    await sharedPool.query(sql);
+    for (const file of MIGRATION_FILES) {
+        const fullPath = path.join(__dirname, 'migrations', file);
+        const sql = fs.readFileSync(fullPath, 'utf8');
+        console.log(`[Migrate] Đang chạy ${file} trên Shared DB...`);
+        await sharedPool.query(sql);
+    }
     console.log('[Migrate] Hoàn tất.');
 }
 

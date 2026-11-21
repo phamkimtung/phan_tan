@@ -1,0 +1,14 @@
+# Copy sang userlist.txt rồi chmod 600. Không commit file userlist.txt thật.
+# auth_type=scram-sha-256: PgBouncer chấp nhận plaintext (tự tạo verifier cho client,
+# dùng plaintext để đăng nhập vào Postgres) HOẶC chuỗi SCRAM-SHA-256$... từ pg_authid.rolpassword.
+# Nếu dùng secret manager, inject nội dung file lúc deploy thay vì ghi cứng ở đây.
+
+"xl_app"          "THAY_BANG_MAT_KHAU_APP"
+"xl_admin"        "THAY_BANG_MAT_KHAU_ADMIN"
+"pgbouncer_admin" "THAY_BANG_MAT_KHAU_CONSOLE_ADMIN"
+"pgbouncer_monitor" "THAY_BANG_MAT_KHAU_CONSOLE_MONITOR"
+
+# Ghi chú:
+# - "xl_app" khớp POSTGRES_APP_USER trong docker-compose.yml và user trong NODE_*_URL / SHARED_DB_URL.
+# - "xl_admin" chỉ cần nếu bạn muốn query admin qua PgBouncer; replication đi thẳng Postgres, không qua PgBouncer.
+# - userlist.txt phải có quyền 0600, owner là user chạy PgBouncer.

@@ -883,6 +883,25 @@ document.addEventListener('DOMContentLoaded', async () => {
                     return;
                 }
 
+                // Khi node quá tải, gateway trả 202 + statusUrl. Poll cho tới
+                // khi worker xử lý xong rồi mới cập nhật lại danh sách lớp.
+                const pollRegistrationRequest = async (statusUrl) => {
+                    const deadline = Date.now() + 30000;
+                    let latest = { status: 'TIMEOUT' };
+                    while (Date.now() < deadline) {
+                        await new Promise(resolve => setTimeout(resolve, 1000));
+                        try {
+                            const statusResponse = await fetch(statusUrl);
+                            if (!statusResponse.ok) continue;
+                            latest = await statusResponse.json();
+                            if (['SUCCEEDED', 'FAILED'].includes(latest.status)) break;
+                        } catch {
+                            // Mạng chập chờn: vẫn thử lại đến hết thời gian chờ.
+                        }
+                    }
+                    return latest;
+                };
+
                 button.disabled = true;
                 try {
                     const response = await fetch('/api/registration/register', {
@@ -892,7 +911,22 @@ document.addEventListener('DOMContentLoaded', async () => {
                     });
                     if (needsLogin(response)) return;
                     const result = await response.json();
-                    if (response.ok) {
+                    if (response.status === 202 && result.queued) {
+                        showAlert(result.message || 'Yêu cầu đã được tiếp nhận, đang xử lý...');
+                        if (result.statusUrl) {
+                            const finalStatus = await pollRegistrationRequest(result.statusUrl);
+                            if (finalStatus.status === 'SUCCEEDED') {
+                                showAlert('Đăng ký thành công!');
+                                notifyOtherTabs(maLop);
+                            } else {
+                                showAlert(
+                                    finalStatus.message || 'Yêu cầu đang được xử lý. Vui lòng làm mới sau.',
+                                    finalStatus.status !== 'TIMEOUT'
+                                );
+                            }
+                        }
+                        await loadRegistrationData();
+                    } else if (response.ok) {
                         showAlert(result.message || 'Đăng ký thành công!');
                         notifyOtherTabs(maLop);
                         await loadRegistrationData();

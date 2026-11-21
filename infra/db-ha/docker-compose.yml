@@ -1,0 +1,169 @@
+name: xlink-db-ha
+
+# Ví dụ self-hosted: 1 primary + 1 streaming replica + PgBouncer.
+# Không commit file .env. Mọi secret đều lấy từ biến môi trường ${...}.
+# Chạy trên Linux/WSL2 (Git Bash có thể dùng được nhưng chmod script cần filesystem hỗ trợ).
+
+services:
+  postgres-primary:
+    image: postgres:16-alpine
+    container_name: xlink-pg-primary
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-xl_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-xl_shared}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --data-checksums
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - wal_keep_size=1GB
+      - -c
+      - max_slot_wal_keep_size=4GB
+      - -c
+      - hot_standby=on
+      - -c
+      - synchronous_commit=on
+      # Nếu cần RPO=0, mở comment dòng dưới và đảm bảo replica dùng application_name=xl_replica.
+      # - -c
+      # - "synchronous_standby_names=ANY 1 (xl_replica)"
+      - -c
+      - "listen_addresses=*"
+    volumes:
+      - primary_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:${PG_PRIMARY_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -h 127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+    networks: [db_ha]
+
+  init-db:
+    image: postgres:16-alpine
+    container_name: xlink-pg-init
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      PG_ADMIN_USER: ${POSTGRES_USER:-xl_admin}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      PG_APP_USER: ${POSTGRES_APP_USER:-xl_app}
+      PG_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?POSTGRES_APP_PASSWORD is required}
+      PG_REPL_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      PG_REPL_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD is required}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        ADMIN="$$PG_ADMIN_USER"
+        APP="$$PG_APP_USER"
+        REPL="$$PG_REPL_USER"
+        psql_h() { psql -h postgres-primary -p 5432 -U "$$ADMIN" -d postgres -Atqc "$$1"; }
+
+        if [ "$$(psql_h "SELECT 1 FROM pg_roles WHERE rolname='$$APP'")" != "1" ]; then
+          psql_h "CREATE ROLE $$APP LOGIN PASSWORD '$$PG_APP_PASSWORD'"
+        fi
+
+        if [ "$$(psql_h "SELECT 1 FROM pg_roles WHERE rolname='$$REPL'")" != "1" ]; then
+          psql_h "CREATE ROLE $$REPL LOGIN REPLICATION PASSWORD '$$PG_REPL_PASSWORD'"
+        fi
+
+        if [ "$$(psql_h "SELECT 1 FROM pg_replication_slots WHERE slot_name='xl_replica_slot'")" != "1" ]; then
+          psql_h "SELECT pg_create_physical_replication_slot('xl_replica_slot');"
+        fi
+
+        for db in xl_cntt xl_kt xl_ck xl_shared; do
+          if [ "$$(psql_h "SELECT 1 FROM pg_database WHERE datname='$$db'")" != "1" ]; then
+            psql_h "CREATE DATABASE $$db"
+          fi
+          psql_h "GRANT CONNECT ON DATABASE $$db TO $$APP"
+          psql -h postgres-primary -p 5432 -U "$$ADMIN" -d "$$db" -Atqc \
+            "GRANT USAGE ON SCHEMA public TO $$APP; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO $$APP; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON SEQUENCES TO $$APP;"
+        done
+        echo "Init roles/slot/databases xong."
+    restart: "no"
+    networks: [db_ha]
+
+  postgres-replica:
+    image: postgres:16-alpine
+    container_name: xlink-pg-replica
+    depends_on:
+      init-db:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-xl_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-xl_shared}
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      PG_REPL_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      PG_REPL_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:?POSTGRES_REPLICATION_PASSWORD is required}
+    volumes:
+      - replica_data:/var/lib/postgresql/data
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        PGDATA=/var/lib/postgresql/data
+        if [ ! -f "$$PGDATA/PG_VERSION" ]; then
+          echo "Đang pg_basebackup từ primary..."
+          PGPASSWORD="$$PG_REPL_PASSWORD" pg_basebackup \
+            -h postgres-primary -p 5432 \
+            -U "$$PG_REPL_USER" \
+            -D "$$PGDATA" -X stream -c fast -P
+          touch "$$PGDATA/standby.signal"
+          cat >> "$$PGDATA/postgresql.auto.conf" <<EOF
+        primary_conninfo = 'host=postgres-primary port=5432 user=$$PG_REPL_USER password=$$PG_REPL_PASSWORD application_name=xl_replica'
+        primary_slot_name = 'xl_replica_slot'
+        EOF
+        fi
+        exec /usr/local/bin/docker-entrypoint.sh postgres \
+          -c hot_standby=on \
+          -c "listen_addresses=*"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -h 127.0.0.1 && psql -U $$POSTGRES_USER -d $$POSTGRES_DB -Atqc 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    networks: [db_ha]
+
+  pgbouncer:
+    image: edoburu/pgbouncer:1.23.1
+    container_name: xlink-pgbouncer
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      postgres-replica:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PGBOUNCER_PORT:-6432}:6432"
+    volumes:
+      - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U pgbouncer_admin -d pgbouncer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    networks: [db_ha]
+
+volumes:
+  primary_data:
+  replica_data:
+
+networks:
+  db_ha:
+    driver: bridge

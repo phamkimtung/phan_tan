@@ -152,7 +152,7 @@ Các biến chính:
 | `NODE_BREAKER_OPEN_MS` | Giữ mạch mở; mặc định `10000` |
 | `NODE_BREAKER_HALF_OPEN_MAX` | Số probe half-open; mặc định `1` |
 | `NODE_CLIENT_MAX_INFLIGHT` | Bulkhead mỗi service đích; mặc định `32` |
-| `HEALTH_PROBE_TIMEOUT_MS` | Hạn mỗi probe health; mặc định `1500` |
+| `HEALTH_PROBE_TIMEOUT_MS` | Hạn mỗi probe health; `.env` đặt `5000` vì Neon cần làm nóng kết nối ở lần đầu |
 | `REQUEST_TIMEOUT_MS` | Hạn request ở registration/evaluate; mặc định `20000` |
 | `SHUTDOWN_TIMEOUT_MS` | Hạn tắt an toàn; mặc định `10000` |
 | `HTTP_REQUEST_TIMEOUT_MS` | Timeout socket request; mặc định `25000` |
@@ -208,12 +208,17 @@ hoặc Git. Các script npm tự gán `NODE_NAME`/`PORT` cho 3 Node, nên các b
    npm run kafka:topics   # nếu dùng Kafka
    ```
 
-   `migrate:reg` áp dụng `002_concurrency_safety.sql`,
-   `003_lost_update_deadlock.sql` và `004_hold_expiry.sql` trên cả 3 Node. Nếu
-   phát hiện đăng ký trùng, chạy `npm run audit:slots`, `npm run fix:slots`
+   - `migrate:shared` áp dụng `001_shared_sync.sql` (read-model) và
+     `003_registration_request.sql` (hàng đợi bền bỉ).
+   - `migrate:reg` áp dụng `002_concurrency_safety.sql`,
+     `003_lost_update_deadlock.sql`, `004_hold_expiry.sql` và
+     `005_idempotency.sql` (replay response POST) trên cả 3 Node DB.
+
+   Nếu phát hiện đăng ký trùng, chạy `npm run audit:slots`, `npm run fix:slots`
    (dry-run), `npm run fix:slots:apply` rồi `npm run migrate:reg` lại. Migration
    004 backfill `han_giu_cho` cho PENDING cũ và thêm trigger/index cho job hủy
-   giữ chỗ quá hạn.
+   giữ chỗ quá hạn. Bắt buộc chạy migrations này **trước khi** bật idempotency
+   và hàng đợi trong production (chưa chạy thì middleware fail-open).
 
 4. Dữ liệu mẫu (chỉ môi trường phát triển):
 
@@ -236,10 +241,30 @@ npm install --prefix sync-service
 npm start
 ```
 
-Mở `http://localhost:3000`. `npm start` chạy 6 tiến trình: Gateway, Evaluate,
-Sync và 3 Node. `concurrently` tự khởi động lại process thoát bất thường sau
-~1 giây (`--restart-tries -1 --restart-after 1000`) và **không** dùng
-`--kill-others`.
+Mở `http://localhost:3000`. **Một lệnh `npm start` chạy toàn bộ 10 tiến trình:**
+Gateway, Evaluate, Sync, 3 Node chính, 3 Node phụ và worker hàng đợi.
+`concurrently` tự khởi động lại process thoát bất thường sau ~1 giây
+(`--restart-tries -1 --restart-after 1000`) và **không** dùng `--kill-others`.
+
+Để failover dùng được node phụ, `.env` phải có:
+
+```env
+NODE_CNTT_URLS_INTERNAL=http://localhost:3001,http://localhost:3011
+NODE_KT_URLS_INTERNAL=http://localhost:3002,http://localhost:3012
+NODE_CK_URLS_INTERNAL=http://localhost:3003,http://localhost:3013
+```
+
+`.env.example` đã khai báo sẵn các dòng này. Node phụ dùng **cùng `NODE_NAME`,
+cùng Node DB, chỉ khác `PORT`** và có `BACKGROUND_JOBS_ENABLED=false`.
+
+Nếu máy yếu hoặc không cần dự phòng, dùng `npm run start:core` (7 tiến trình,
+không có node phụ). Có thể chạy riêng `npm run start:standby` nếu đã dùng
+`start:core`.
+
+> Vì `concurrently` tự restart, khi bạn kill thử process 3001 thì node chính sẽ
+> dựng lại sau ~1 giây. Để quan sát rõ standby nhận request, dùng
+> `npm run verify:failover` hoặc chạy riêng `start:core` + `start:standby`
+> ngoài supervisor tự restart.
 
 Chạy riêng:
 
@@ -254,12 +279,18 @@ Các script chính:
 
 | Lệnh | Tác dụng |
 |---|---|
-| `npm start` | Gateway + Evaluate + Sync + 3 Node, tự restart |
+| `npm start` | **Tất cả**: Gateway + Evaluate + Sync + 3 Node + 3 standby + worker (10 process) |
+| `npm run start:core` | Bản nhẹ: 7 process, không có node phụ |
 | `npm run start:auth` | Gateway (3000) |
 | `npm run start:evaluate` | Evaluate (3004) |
 | `npm run start:sync` | Sync (3005) |
 | `npm run start:reg` | Cả 3 Node |
+| `npm run start:standby` | Cả 3 node phụ |
+| `npm run start:cntt-extra` / `kt-extra` / `ck-extra` | Thêm 1 process cho đúng khoa đó (cùng DB, khác PORT) |
+| `npm run start:extra` | Cả 3 process mở rộng |
+| `npm run start:reg-queue` | Worker hàng đợi chuyên trách; đã có trong `npm start`, dùng riêng khi muốn tách process |
 | `npm run start:cntt` / `start:kt` / `start:ck` | Một Node |
+| `npm run start:cntt-standby` / `start:kt-standby` / `start:ck-standby` | Node phụ cùng `NODE_NAME`, khác `PORT`, tắt job nền |
 | `npm run dev` | Toàn hệ thống với `--watch` |
 | `npm run migrate:shared` | Migration Shared DB |
 | `npm run migrate:reg` | Migration 002 + 003 + 004 trên 3 Node |
@@ -334,7 +365,10 @@ Chi tiết: [`CHONG_OVERSALE.md`](./CHONG_OVERSALE.md) và
 
 - Mọi lời gọi Node/Evaluate có timeout + circuit breaker + bulkhead.
 - Đọc danh sách lớp: partial + header `X-Degraded-Nodes`.
-- Ghi (đăng ký/xác nhận): fail-closed nếu thiếu dữ liệu Node.
+- Ghi (đăng ký/xác nhận): **không còn hard-fail** khi một node không trả danh
+  sách đã đăng ký. Gateway lấy phần thiếu từ read-model `dang_ky_hoc_phan` trên
+  Shared DB; Node đích vẫn là chốt chặn cuối (trùng lịch/trùng môn/sĩ số được
+  kiểm tra bằng transaction + `UPDATE ... WHERE si_so_con_lai > 0`).
 - `/api/health/live` tách khỏi `/api/health` để load balancer không giết Gateway
   chỉ vì một Node sập.
 
@@ -368,7 +402,8 @@ cầu đăng nhập, trừ khi nêu khác.
 | `GET` | `/api/registration/classes` | Lớp đang mở từ 3 Node |
 | `GET` | `/api/registration/prerequisites` | Trạng thái tiên quyết cho UI |
 | `GET` | `/api/registration/my-classes` | Lớp đang giữ còn hạn / đã xác nhận |
-| `POST` | `/api/registration/register` | Giữ chỗ 5 phút; `{ "ma_lop": "..." }` |
+| `POST` | `/api/registration/register` | Giữ chỗ 5 phút; `{ "ma_lop": "..." }`. Khi node quá tải trả `202` kèm `statusUrl` |
+| `GET` | `/api/registration/requests/:requestId` | Trạng thái yêu cầu xếp hàng (`QUEUED`/`PROCESSING`/`SUCCEEDED`/`FAILED`); chỉ của chính sinh viên |
 | `POST` | `/api/registration/confirm-all` | Xác nhận hold còn hạn; hold quá hạn bị hủy |
 | `POST` | `/api/registration/cancel` | Hủy lớp; `{ "ma_lop": "..." }` |
 | `GET` | `/api/grades` | Sinh viên đã xác nhận (GIANG_VIEN) |
@@ -399,7 +434,273 @@ mật khẩu seed ban đầu là `123456`. Chỉ dùng ở môi trường phát 
 | Không có event Kafka | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_SASL_MECHANISM`, `KAFKA_CA_CERT_PATH` |
 | Muốn tắt đồng bộ bất đồng bộ | Đặt `SHARED_SYNC_MODE=sync` để Gateway ghi trực tiếp Shared DB |
 
-Khi một Node sập, đọc dữ liệu vẫn partial nhưng ghi vào Node đó bị chặn. Khi
-Evaluate sập, đăng ký bị chặn (fail-closed) vì không xác minh được tiên quyết.
 Khi Redis sập, đăng ký vẫn chạy nhưng tải lên Neon tăng và khóa 2 tab có thể
 không hiệu lực (DB vẫn chặn oversell/trùng lớp).
+
+## Failover cụm node — node sập vẫn đăng ký được
+
+Mỗi khoa có thể có nhiều endpoint theo thứ tự ưu tiên. Gateway thử lần lượt,
+endpoint đầu thành công thì dừng, không gọi các endpoint sau:
+
+```env
+NODE_CNTT_URLS_INTERNAL=http://10.0.1.11:3001,http://10.0.1.12:3001
+NODE_KT_URLS_INTERNAL=http://10.0.2.11:3002
+NODE_CK_URLS_INTERNAL=http://10.0.3.11:3003
+```
+
+Chạy instance dự phòng (cùng `NODE_NAME`, cùng Node DB, chỉ khác `PORT`):
+
+```bash
+npm run migrate:reg         # BẮT BUỘC 1 lần cho mỗi Node DB (kể cả standby)
+npm run start:cntt          # leader: chạy job nền
+npm run start:cntt-standby  # phụ: BACKGROUND_JOBS_ENABLED=false
+```
+
+`migrate:reg` tạo bảng `idempotency_record` (`005_idempotency.sql`). Nếu chưa
+chạy, middleware tự fail-open nhưng POST timeout/5xx sẽ không replay được.
+
+### Các tình huống node sập
+
+| Tình huống | Hành vi |
+|---|---|
+| Node đích chết hẳn, có standby | POST tự sang endpoint phụ (cùng Node DB) |
+| Node đích treo / timeout / 5xx | Gateway sinh `x-idempotency-key`, retry sang phụ; node trả response cũ |
+| Một khoa khác sập | Không chặn đăng ký; danh sách đã đăng ký lấy từ read-model `dang_ky_hoc_phan` |
+| Evaluate sập | Vẫn fail-closed (không xác minh được tiên quyết) |
+
+Gateway gắn header `X-Degraded-Nodes` khi có node không phản hồi.
+
+Quy tắc chuyển mạch chi tiết:
+
+- `GET/HEAD`: chuyển endpoint khác khi timeout, 5xx hoặc breaker mở.
+- `POST`: chuyển endpoint khác khi node chết hẳn (connection refused/DNS),
+  breaker mở, **hoặc** khi có idempotency key (timeout/5xx) — record được lưu
+  trong Node DB nên chính/phụ dùng chung, không ghi trùng.
+- Dùng `GET /health/ready` làm readiness cho LB node; endpoint này chỉ probe
+  đúng DB của `NODE_NAME` hiện tại. `/api/health/live` của Gateway giữ nguyên.
+
+> Failover ở trên chỉ cứu trường hợp **process node chết/treo**. Nếu mất Node DB
+> thì phải promote replica ở tầng hạ tầng; ứng dụng không tự promote được.
+
+## 11. Bốn cơ chế xử lý sự cố — đã hoàn thiện
+
+| # | Cơ chế | Triển khai | Mặc định |
+|---|---|---|---|
+| 1 | Load balancing active-active | `auth-service/lib/nodeClient.js` | **BẬT** |
+| 2 | Health check + failover | `/health/live`, `/health/ready`, breaker, standby scripts | **BẬT** |
+| 3 | Message queue | `registrationQueue.js`, `003_registration_request.sql`, `registrationRequestWorker.js` | Gateway BẬT, worker chuyên trách TẮT |
+| 4 | Database replication | [`infra/db-ha/`](./infra/db-ha/README.md) | Cấu hình/runbook, cần DBA thực thi |
+
+> Bảng `dot_dang_ky` và API `/api/registration/periods` vẫn giữ nguyên như
+> phiên bản gốc (chỉ để hiển thị đợt). **Không còn gate chặn đăng ký theo đợt.**
+
+### 1. Load balancing active-active
+
+Khi một khoa có nhiều endpoint cùng `NODE_NAME`/cùng Node DB, `nodeClient`
+chọn endpoint có `inFlight` thấp nhất; breaker `OPEN` bị đẩy xuống cuối để
+fail-fast rồi chuyển tiếp. Chỉ áp dụng cho request retry-safe (GET/HEAD hoặc
+POST đã có `x-idempotency-key`). Tắt bằng `NODE_CLIENT_BALANCED=false` để quay
+lại failover thuần theo thứ tự khai báo.
+
+### 2. Health check + failover
+
+Xem mục "Failover cụm node" ở trên. Điểm mấu chốt: node phụ phải **cùng
+`NODE_NAME`, cùng Node DB, chỉ khác `PORT`**; tuyệt đối không trỏ sang Node DB
+của khoa khác. POST timeout/5xx chỉ retry khi có idempotency key.
+
+### 3. Message queue
+
+Shared DB `registration_request` là nguồn sự thật; Kafka chỉ là tín hiệu đánh
+thức (optional, lazy-load — không cài `kafkajs` vẫn chạy). Khi node trả
+`SERVICE_BUSY`/`5xx`/timeout, Gateway lưu yêu cầu với **chung idempotency key**,
+trả `202 { queued, requestId, statusUrl }`. Frontend poll statusUrl tối đa 30
+giây rồi tải lại dữ liệu.
+
+```powershell
+npm start                 # đã gồm 1 worker chuyên trách
+npm run start:reg-queue   # chỉ dùng khi tách riêng worker ra khỏi npm start
+```
+
+Worker claim bằng `FOR UPDATE SKIP LOCKED`, xử lý tuần tự (`BATCH_SIZE=1`),
+retry exponential (`MAX_ATTEMPTS=20`) rồi chuyển `FAILED`. Dù worker retry,
+Node DB vẫn chặn trùng/ghi vượt sĩ số. Chưa chạy `migrate:shared` thì worker
+tự dừng và in hướng dẫn thay vì log lỗi liên tục. Không chạy thêm
+`start:reg-queue` khi đã dùng `npm start`, và không bật
+`REGISTRATION_QUEUE_WORKER_ENABLED=true` trong node nếu worker chuyên trách
+đang chạy.
+
+### 4. Database replication
+
+App-level failover **không cứu được mất Node DB**. Runbook primary/replica,
+PgBouncer, fencing chống split-brain và script promote/check nằm trong
+[`infra/db-ha/README.md`](./infra/db-ha/README.md). Cần DBA/hạ tầng thực thi;
+code app chỉ chuẩn bị URL ổn định và không tự promote.
+
+### 5. Mở rộng khi một node quá tải
+
+**Có thể chia tải, nhưng chỉ trong cùng khoa.** Không gửi lớp CNTT sang node
+KT/CK vì mỗi khoa có Node DB riêng; node khác không có dữ liệu lớp đó.
+
+Hệ thống đã có sẵn 3 lớp chịu tải:
+
+1. Gateway chặn sớm: `REGISTER_MAX_INFLIGHT`, `NODE_CLIENT_MAX_INFLIGHT`.
+2. nodeClient chọn endpoint **ít request đang bay nhất** trong cùng khoa.
+3. Khi node trả `SERVICE_BUSY`/5xx/timeout → Gateway xếp hàng, trả `202`; worker
+   xử lý sau (`REGISTRATION_QUEUE_BATCH_SIZE=1` để giữ thứ tự).
+
+**Thêm process cho cùng khoa** (cùng `NODE_NAME`, cùng Node DB, khác `PORT`,
+tắt job nền):
+
+```powershell
+npm run start:cntt-extra   # CNTT :3021
+npm run start:kt-extra     # KT   :3022
+npm run start:ck-extra     # CK   :3023
+npm run start:extra        # cả 3
+```
+
+Rồi khai báo endpoint mới vào `.env` (thứ tự: chính, phụ, extra):
+
+```env
+NODE_CNTT_URLS_INTERNAL=http://localhost:3001,http://localhost:3011,http://localhost:3021
+```
+
+`nodeClient` tự phân tải theo `inFlight`; không cần sửa code. Có thể thêm nhiều
+process nữa miễn dùng cổng khác và khai báo URL.
+
+**Nếu Node DB mới là nút thắt** thì thêm process không giúp gì. Lúc đó cần:
+PgBouncer (đã có cấu hình trong `infra/db-ha/`), read replica cho các truy vấn
+đọc (`*_ro`), tăng `PG_POOL_MAX` có kiểm soát, và cân nhắc phân vùng bảng.
+Hiện code **chưa tự route GET sang replica** — đây là việc cần làm tiếp nếu
+tỷ lệ đọc cao.
+
+## 12. Báo cáo kiểm chứng
+
+Ngày chạy: **2026-11-21**. Phạm vi: unit test + runtime trên cụm local kết nối
+Neon. Kết quả dưới đây là kết quả thực tế đã chạy, không phải giả định.
+
+### 12.1. Unit test
+
+| Lệnh | Mục tiêu test | Kết quả |
+|---|---|---|
+| `npm run test:auth` | Timeout, circuit breaker, bulkhead, failover, load balancing, queue | **19/19** |
+| `npm run test:reg` | Retry deadlock, idempotency replay, worker claim, backoff | **12/12** |
+| `npm run test:sync` | Map event `COURSE_*` sang read-model | **6/6** |
+| `npm run test:evaluate` | Điều kiện tiên quyết, batch, điểm số | **12/12** |
+| `npm run test:runtime` | `asyncHandler`, error handler, probe timeout, process guard | **12/12** |
+
+**Tổng: 61/61 pass.** `npm run verify:failover` (15 test trong `nodeClient.test.js`)
+cũng pass, bao gồm ca “chọn endpoint đang có ít request đang bay nhất”.
+
+> Dòng log `❌ Thiếu NODE_CNTT_URL...` trong `test:reg` là ca cố tình giả lập
+> thiếu env, không phải test fail.
+
+### 12.2. Runtime — khởi động và readiness
+
+**Mục tiêu:** một lệnh `npm start` dựng đủ cụm, mỗi node phụ phải cùng
+`NODE_NAME` với node chính và tự trả `200` khi DB của khoa đó dùng được.
+
+```powershell
+npm start
+Invoke-RestMethod http://localhost:3000/api/health/live
+Invoke-RestMethod http://localhost:3011/health/ready
+Invoke-RestMethod http://localhost:3012/health/ready
+Invoke-RestMethod http://localhost:3013/health/ready
+```
+
+| Endpoint | `node` | `db` | HTTP |
+|---|---|---|---|
+| `:3001/health/ready` | CNTT | `ok` | 200 |
+| `:3011/health/ready` | CNTT | `ok` | 200 |
+| `:3002/health/ready` | KT | `ok` | 200 |
+| `:3012/health/ready` | KT | `ok` | 200 |
+| `:3003/health/ready` | CK | `ok` | 200 |
+| `:3013/health/ready` | CK | `ok` | 200 |
+
+**Sự cố đã gặp và xử lý:** ban đầu `:3012` trả
+`503 { db: "timeout" }` dù `:3002` vẫn `ok`. Cả hai dùng chung `NODE_KT_URL`
+nên không phải sai cấu hình — nguyên nhân là pool mới của process phụ cần
+TCP/TLS + đánh thức Neon, vượt ngưỡng `1500ms`. Đã tăng
+`HEALTH_PROBE_TIMEOUT_MS=5000` trong `.env`; sau restart cả 6 node lên `ok`.
+
+### 12.3. Runtime — load balancing active-active
+
+**Mục tiêu:** chứng minh request được chia giữa node chính và node phụ **cùng
+khoa**, không dồn hết vào node chính và không đẩy sang khoa khác.
+
+**Cách test:** đăng nhập `sv001`/`sv002`/`sv003`, bắn **12 request đồng thời**
+mỗi khoa tới `/api/registration/classes?ma_khoa=...`, sau đó đếm log theo prefix
+của `concurrently` (`[3] [x]` = node chính, `[4] [x]` = node phụ).
+
+| Khoa | Node chính | Node phụ | Tổng |
+|---|---|---|---|
+| CNTT | `:3001` = **10** | `:3011` = **2** | 12 |
+| KT | `:3002` = **9** | `:3012` = **3** | 12 |
+| CK | `:3003` = **7** | `:3013` = **5** | 12 |
+
+36/36 request trả về thành công.
+
+> Lưu ý: nếu bắn request **tuần tự**, node chính luôn rảnh hơn hoặc bằng phụ
+> nên phụ nhận 0 request. Phải tạo đồng thời thì least-inflight mới phát huy
+> tác dụng. Đây là hành vi đúng của thuật toán, không phải lỗi.
+
+### 12.4. Runtime — failover khi node chính sập
+
+**Mục tiêu:** sinh viên vẫn đăng ký được khi process node chính chết, trong
+khoảng thời gian supervisor chưa kịp dựng lại.
+
+**Cách test:** `Stop-Process` node server của `:3001`, `:3002`, `:3003` lần
+lượt; ngay lập tức gửi 8 request tới khoa tương ứng.
+
+| Khoa | HTTP ok/fail | Log node chính | Log node phụ | Cổng chính lên lại |
+|---|---|---|---|---|
+| CNTT | **8/0** | 0 | `:3011` = **8** | có |
+| KT | **8/0** | 0 | `:3012` = **8** | có |
+| CK | **8/0** | 0 | `:3013` = **8** | có |
+
+Sau failover, `/api/health` cho thấy breaker tách riêng:
+`node:CNTT:0/1`, `node:KT:0/1`, `node:CK:0/1`. Breaker của endpoint chết mở,
+endpoint phụ vẫn `CLOSED`.
+
+### 12.5. Runtime — idempotency, queue và đăng ký thật
+
+| Mục tiêu | Cách test | Kết quả |
+|---|---|---|
+| Replay POST an toàn | Gọi `POST /api/registration/register` trực tiếp node, cùng `x-idempotency-key` + cùng body 2 lần | Lần 2 HTTP 200 kèm `X-Idempotent-Replay: true` |
+| Chặn dùng lại key sai mục đích | Giữ key cũ nhưng đổi `ma_lop` | `409 IDEMPOTENCY_CONFLICT` |
+| Timeout nhưng không ghi trùng | Lần đầu bị cắt ở request deadline 20s, retry cùng key | Server vẫn lưu record; retry replay đúng response cũ, không tạo bản ghi mới |
+| Luồng sinh viên thật | Đăng nhập `sv002`, POST `/api/registration/register` với `L-KT301-01` qua Gateway | `200`, trạng thái `PENDING`, có `han_giu_cho` (~9,3s) |
+| Queue worker | Kiểm tra process + endpoint tra cứu | `queueWorker.js` đang chạy; `GET /api/registration/requests/<id lạ>` trả `404` đúng |
+| Lỗi phát hiện khi đọc log | `TypeError: release is not a function` làm node crash, supervisor phải restart | Đã sửa trong `middleware/idempotency.js`: chỉ resolve gate 1 lần dù Express emit cả `finish` lẫn `close`. `node --check` sạch, `test:reg` **12/12**. Đã bật lại `npm start` để kiểm chứng runtime: bắn 1 POST cùng key và 4 request đồng thời → **4/4 HTTP 200**, `X-Idempotent-Replay: true`, **0 dòng crash**, `:3001` vẫn listen. Sau đó đã tắt cụm |
+
+### 12.6. Phạm vi chưa test
+
+- Node mở rộng `:3021/:3022/:3023` (`npm run start:extra`): script đã có và
+  kiểm tra cấu hình hợp lệ, nhưng chưa nối URL vào `.env` nên chưa nằm trong
+  đợt đo load balancing này. Muốn test thì thêm cổng vào `NODE_*_URLS_INTERNAL`
+  rồi chạy lại mục 12.3.
+- Promote replica / PgBouncer trong `infra/db-ha/`: chỉ là runbook hạ tầng, cần
+  DBA thực thi trên môi trường có replica thật.
+
+**Kết luận:** 4 cơ chế chịu lỗi (load balancing, health check/failover, message
+queue, database replication ở mức cấu hình/runbook) đã được kiểm chứng ở mức
+unit + runtime. Trong quá trình test đã phát hiện và sửa 1 lỗi crash ở
+idempotency middleware (xem 12.5), sau đó **đã chạy lại runtime để xác nhận**
+không còn uncaught exception. Unit test cuối cùng: `test:auth` **19/19**,
+`test:reg` **12/12** (tổng bộ 61/61 vẫn giữ nguyên). Cụm đang ở trạng thái
+**đã dừng**; chỉ cần `npm start` là chạy lại đầy đủ 10 process.
+
+## 13. Lịch sử thay đổi (2026-11-21)
+
+| # | Thay đổi | File / đối tượng |
+|---|---|---|
+| 1 | **Gỡ hoàn toàn chia đợt đăng ký**: bỏ middleware gate, bỏ rule cohort, bỏ biến `REGISTRATION_WINDOW_*`, bỏ migration cohort khỏi danh sách chạy | Xóa `auth-service/lib/registrationWindow.js`, `auth-service/tests/registrationWindow.test.js`, `sync-service/migrations/002_registration_cohort.sql`; sửa `auth-service/server.js`, `auth-service/controllers/authController.js`, `sync-service/migrate.js`, `.env.example`, `db.txt`, README |
+| 2 | Giữ nguyên bảng `dot_dang_ky`, seed và `GET /api/registration/periods` chỉ để hiển thị — **không còn chặn đăng ký** | Không đổi |
+| 3 | **Một lệnh `npm start` chạy toàn bộ 10 process**: thêm node phụ `3011/3012/3013` và worker vào supervisor; thêm `start:core` (7 process, không standby) | `package.json`, `.env`, `.env.example`, README mục 7 |
+| 4 | Thêm script mở rộng `start:cntt-extra` / `kt-extra` / `ck-extra` / `start:extra` cho cổng `3021–3023` (cùng `NODE_NAME`, cùng Node DB, khác `PORT`) | `package.json`, README mục 11.5 |
+| 5 | Gateway và worker chấp nhận cả biến mới `NODE_*_URLS_INTERNAL` lẫn biến cũ `NODE_*_URL_INTERNAL` | `auth-service/server.js`, `registration-service/services/registrationRequestWorker.js` |
+| 6 | Tăng `HEALTH_PROBE_TIMEOUT_MS` từ `1500` lên `5000` ms để node phụ kịp làm nóng kết nối Neon | `.env`, `.env.example`, README mục 5 và 12.2 |
+| 7 | Sửa crash `TypeError: release is not a function` khi Express emit cả `finish` lẫn `close`: chỉ resolve gate idempotency đúng 1 lần | `registration-service/middleware/idempotency.js`, README mục 12.5 |
+| 8 | Bổ sung báo cáo kiểm chứng runtime (readiness, load balancing, failover, idempotency, queue) và lịch sử thay đổi | `README_PROJECT.md` mục 12, mục 13 |
+
+**Trạng thái:** các thay đổi trên **chưa được commit/push**. Migration vẫn phải chạy
+1 lần trước khi start (`npm run migrate:shared`, `npm run migrate:reg`).

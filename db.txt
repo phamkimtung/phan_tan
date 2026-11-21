@@ -174,9 +174,43 @@ CREATE INDEX idx_shared_dk_sv ON dang_ky_hoc_phan(ma_sv);
 CREATE INDEX idx_shared_dk_lhp ON dang_ky_hoc_phan(ma_lhp);
 CREATE INDEX idx_shared_dk_trang_thai ON dang_ky_hoc_phan(trang_thai);
 
+-- 12. Bảng hàng đợi yêu cầu đăng ký bền bỉ (cơ chế 3)
+--     Shared DB là nguồn sự thật; Kafka chỉ là tín hiệu đánh thức worker.
+--     idempotency_key dùng CHUNG với luồng trực tiếp -> retry không ghi trùng.
+CREATE TABLE registration_request (
+    request_id        UUID PRIMARY KEY,
+    idempotency_key   VARCHAR(200) NOT NULL UNIQUE,
+    ma_sv             VARCHAR(20)  NOT NULL,
+    ma_lop            VARCHAR(30)  NOT NULL,
+    ma_khoa           VARCHAR(10),
+    hoc_ky            VARCHAR(10),
+    nam_hoc           VARCHAR(10),
+    request_type      VARCHAR(20)  NOT NULL DEFAULT 'REGISTER',
+    status            VARCHAR(20)  NOT NULL DEFAULT 'QUEUED'
+                      CHECK (status IN ('QUEUED','PROCESSING','SUCCEEDED','FAILED')),
+    attempts          INT          NOT NULL DEFAULT 0,
+    next_attempt_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    locked_at         TIMESTAMP,
+    response          JSONB,
+    error             TEXT,
+    created_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_regreq_pending ON registration_request (status, next_attempt_at);
+CREATE INDEX idx_regreq_sv ON registration_request (ma_sv);
+
 -- ============================================================
 -- NODE KHOA SCHEMA (mẫu cho CNTT — đổi mã khoa cho node khác)
 -- ============================================================
+-- Mỗi Node DB (kể cả node phụ) CẦN thêm bảng idempotency_record để
+-- Gateway retry POST an toàn khi node chính timeout/5xx:
+--   CREATE TABLE idempotency_record (
+--       node_name VARCHAR(20) NOT NULL, idem_key VARCHAR(200) NOT NULL,
+--       fingerprint VARCHAR(64) NOT NULL, status INT NOT NULL,
+--       response JSONB NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+--       expires_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP + INTERVAL '24 hours',
+--       PRIMARY KEY (node_name, idem_key));
+-- (nguồn đầy đủ: registration-service/migrations/005_idempotency.sql)
 
 -- 1. Bảng giang_vien
 CREATE TABLE giang_vien (

@@ -27,6 +27,9 @@ const DEFAULT_HALF_OPEN_MAX = Number(process.env.NODE_BREAKER_HALF_OPEN_MAX || 1
 // request xếp hàng sẽ dồn ứ; chặn sớm (503 SERVICE_BUSY) bảo vệ Gateway và
 // tránh khuếch đại tải sang service đang yếu.
 const DEFAULT_MAX_INFLIGHT = Math.max(1, Number(process.env.NODE_CLIENT_MAX_INFLIGHT || 32));
+// Load balancing active-active: bật mặc định. Đặt NODE_CLIENT_BALANCED=false
+// để quay lại failover thuần theo thứ tự khai báo URL.
+const BALANCE_DEFAULT = String(process.env.NODE_CLIENT_BALANCED || 'true').toLowerCase() !== 'false';
 
 const STATES = {
     CLOSED: 'CLOSED',
@@ -188,6 +191,75 @@ function createNodeClient({
     function inflightFor(service) {
         return inFlight.get(service) || 0;
     }
+
+    // Một khoa có thể có nhiều endpoint (chính/phụ) theo thứ tự ưu tiên.
+    // Cấu hình cũ truyền string -> vẫn là 1 endpoint, giữ nguyên tên breaker.
+    function endpointsFor(nodeName) {
+        const value = nodes[nodeName];
+        if (!value) return [];
+        const list = Array.isArray(value) ? value : [value];
+        return list.filter(Boolean).map((url, index) => ({ url, index }));
+    }
+
+    function nodeServiceName(nodeName, endpointCount, index) {
+        // Tương thích ngược: 1 endpoint thì snapshot vẫn là 'node:CNTT'.
+        return endpointCount <= 1 ? `node:${nodeName}` : `node:${nodeName}:${index}`;
+    }
+
+    const UNREACHABLE_CODES = new Set([
+        'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
+    ]);
+
+    function isSafeToRetryWrite(err, service) {
+        if (!err) return false;
+        // Breaker mở: request() fail-fast, chắc chắn chưa gọi mạng.
+        if (err.code === 'SERVICE_UNAVAILABLE') {
+            const circuit = breakerFor(service);
+            return Boolean(circuit && circuit.state === STATES.OPEN);
+        }
+        if (err.code !== 'UPSTREAM_UNAVAILABLE') return false;
+        // Connection refused / DNS lỗi: process đích không nhận được request.
+        const fetchError = err.cause;
+        const sysError = fetchError && fetchError.cause;
+        const code = (sysError && sysError.code) || (fetchError && fetchError.code);
+        return UNREACHABLE_CODES.has(code);
+    }
+
+    function hasIdempotencyKey(options) {
+        const headers = options && options.headers;
+        if (!headers || typeof headers !== 'object') return false;
+        const entry = Object.keys(headers).find(
+            key => key.toLowerCase() === 'x-idempotency-key',
+        );
+        return Boolean(entry && headers[entry]);
+    }
+
+    function canFailOver(err, method, service, options = {}) {
+        if (!err) return false;
+        if (['REQUEST_ABORTED', 'NODE_NOT_CONFIGURED'].includes(err.code)) return false;
+
+        // Node chết hẳn -> an toàn thử endpoint khác, kể cả POST (đăng ký).
+        if (isSafeToRetryWrite(err, service)) return true;
+
+        if (err.code === 'SERVICE_BUSY') return false;
+        if (err.status >= 400 && err.status < 500) return false;
+
+        const upper = String(method || 'GET').toUpperCase();
+        if (upper === 'GET' || upper === 'HEAD') return true;
+
+        // Timeout/5xx là lỗi mơ hồ với write. Chỉ retry khi request mang
+        // idempotency key — node sẽ trả lại kết quả cũ thay vì ghi lại.
+        return hasIdempotencyKey(options);
+    }
+
+    // Khởi tạo breaker cho MỌI endpoint (kể cả standby chưa từng được gọi)
+    // để /api/health thấy đầy đủ trạng thái cụm node.
+    Object.keys(nodes).forEach((nodeName) => {
+        const endpoints = endpointsFor(nodeName);
+        endpoints.forEach((item) => {
+            breakerFor(nodeServiceName(nodeName, endpoints.length, item.index));
+        });
+    });
 
     /**
      * Gọi một URL JSON với timeout + circuit breaker + bulkhead.
@@ -357,8 +429,8 @@ function createNodeClient({
     }
 
     function nodeUrl(nodeName, endpoint) {
-        const base = nodes[nodeName];
-        if (!base) {
+        const endpoints = endpointsFor(nodeName);
+        if (endpoints.length === 0) {
             throw createServiceError(
                 500,
                 `Không cấu hình URL cho node ${nodeName}.`,
@@ -366,18 +438,72 @@ function createNodeClient({
                 `node:${nodeName}`,
             );
         }
-        return `${base}${endpoint}`;
+        return `${endpoints[0].url}${endpoint}`;
     }
 
     /**
      * Gọi Node khoa. timeoutMs mặc định: GET 2.5s, POST 8s.
      */
-    function callNode(nodeName, endpoint, options = {}) {
-        return request({
-            service: `node:${nodeName}`,
-            url: nodeUrl(nodeName, endpoint),
-            ...options,
-        });
+    async function callNode(nodeName, endpoint, options = {}) {
+        const endpoints = endpointsFor(nodeName);
+        if (endpoints.length === 0) {
+            throw createServiceError(
+                500,
+                `Không cấu hình URL cho node ${nodeName}.`,
+                'NODE_NOT_CONFIGURED',
+                `node:${nodeName}`,
+            );
+        }
+
+        // Một endpoint: giữ nguyên hành vi/tên breaker cũ.
+        if (endpoints.length === 1) {
+            return request({
+                service: nodeServiceName(nodeName, 1, 0),
+                url: `${endpoints[0].url}${endpoint}`,
+                ...options,
+            });
+        }
+
+        // Load balancing: chọn endpoint đang có ít request đang bay nhất.
+        // Chỉ áp dụng cho request có thể retry an toàn (GET hoặc POST có
+        // idempotency key). Các endpoint breaker OPEN bị đẩy xuống cuối để
+        // request() fail-fast rồi canFailOver() chuyển tiếp.
+        let candidates = endpoints;
+        const upperMethod = String(options.method || 'GET').toUpperCase();
+        const retrySafe = upperMethod === 'GET' || upperMethod === 'HEAD'
+            || hasIdempotencyKey(options);
+        const balanced = options.balanced === undefined ? BALANCE_DEFAULT : options.balanced;
+        if (balanced !== false && retrySafe) {
+            const serviceOf = item => nodeServiceName(nodeName, endpoints.length, item.index);
+            const isOpen = (item) => {
+                const circuit = breakerFor(serviceOf(item));
+                return Boolean(circuit && circuit.state === STATES.OPEN);
+            };
+            const healthy = endpoints.filter(item => !isOpen(item));
+            if (healthy.length > 0) {
+                const inflated = [...healthy].sort((a, b) =>
+                    inflightFor(serviceOf(a)) - inflightFor(serviceOf(b)) || a.index - b.index
+                );
+                candidates = [...inflated, ...endpoints.filter(item => isOpen(item))];
+            }
+        }
+
+        // Thử theo thứ tự đã chọn, success thì dừng ngay.
+        let lastError = null;
+        for (const item of candidates) {
+            const service = nodeServiceName(nodeName, endpoints.length, item.index);
+            try {
+                return await request({
+                    service,
+                    url: `${item.url}${endpoint}`,
+                    ...options,
+                });
+            } catch (err) {
+                lastError = err;
+                if (!canFailOver(err, options.method, service, options)) throw err;
+            }
+        }
+        throw lastError;
     }
 
     /**

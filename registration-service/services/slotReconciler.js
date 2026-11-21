@@ -14,6 +14,8 @@ const { initRedis, getRedis } = require('../../shared/redis');
 const slots = require('../lib/slotCounter');
 
 const INTERVAL_MS = Math.max(5000, Number(process.env.SLOT_RECONCILE_INTERVAL_MS || 60000));
+// setAvailBatch() ghi đè bộ đếm Redis từ DB -> chỉ một instance được đối soát.
+const ENABLED = String(process.env.BACKGROUND_JOBS_ENABLED || 'true').toLowerCase() !== 'false';
 
 let timer = null;
 let running = false;
@@ -45,6 +47,10 @@ async function reconcileOnce() {
 }
 
 function startSlotReconciler() {
+    if (!ENABLED) {
+        console.warn(`[SlotReconciler/${NODE_NAME}] đang tắt (BACKGROUND_JOBS_ENABLED=false).`);
+        return reconcileOnce;
+    }
     stopped = false;
     // Chạy ngay sau khi process lên (không block listen).
     reconcileOnce();
