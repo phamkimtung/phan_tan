@@ -90,6 +90,9 @@ CREATE TABLE ket_qua_hoc_tap (
     UNIQUE (ma_sv, ma_lop)
 );
 CREATE INDEX idx_kq_sv_mon ON ket_qua_hoc_tap(ma_sv, ma_mon);
+-- Covering index cho bước check tiên quyết (index-only scan).
+CREATE INDEX idx_kq_sv_mon_cover ON ket_qua_hoc_tap(ma_sv, ma_mon)
+    INCLUDE (diem_so, trang_thai);
 
 -- 7. Bảng dot_dang_ky
 CREATE TABLE dot_dang_ky (
@@ -198,6 +201,42 @@ CREATE TABLE registration_request (
 );
 CREATE INDEX idx_regreq_pending ON registration_request (status, next_attempt_at);
 CREATE INDEX idx_regreq_sv ON registration_request (ma_sv);
+-- 12. Dead Letter Queue cho Sync Consumer
+--     Event không xử lý được sau SYNC_MAX_RETRIES lần (hoặc lỗi cứng) được
+--     publish sang <topic>.dlq và ghi 1 dòng ở đây để đếm/audit/replay.
+CREATE TABLE dead_letter_event (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_topic      VARCHAR(200) NOT NULL,
+    source_partition  INT,
+    source_offset     BIGINT,
+    dlq_topic         VARCHAR(200) NOT NULL,
+    consumer          VARCHAR(100) NOT NULL,
+    event_id          BIGINT,
+    source_node       VARCHAR(50),
+    ma_sv             VARCHAR(20),
+    ma_lhp            VARCHAR(30),
+    event_type        VARCHAR(50),
+    reason            VARCHAR(50) NOT NULL
+                      CHECK (reason IN ('INVALID_JSON','INVALID_EVENT','NON_RETRYABLE','MAX_RETRIES')),
+    error_message     TEXT,
+    attempts          INT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    payload           JSONB,
+    failed_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    replayed_at       TIMESTAMP,
+    UNIQUE (source_topic, source_partition, source_offset, consumer)
+);
+CREATE INDEX idx_dlq_failed_at ON dead_letter_event(failed_at DESC);
+CREATE INDEX idx_dlq_source_topic ON dead_letter_event(source_topic);
+CREATE INDEX idx_dlq_ma_sv ON dead_letter_event(ma_sv);
+CREATE INDEX idx_dlq_reason ON dead_letter_event(reason);
+
+CREATE VIEW dlq_stats AS
+SELECT source_topic, dlq_topic, reason,
+       COUNT(*)::bigint AS so_event,
+       MIN(failed_at) AS cu_nhat,
+       MAX(failed_at) AS moi_nhat
+FROM dead_letter_event
+GROUP BY source_topic, dlq_topic, reason;
 
 -- ============================================================
 -- NODE KHOA SCHEMA (mẫu cho CNTT — đổi mã khoa cho node khác)
@@ -306,6 +345,8 @@ CREATE TABLE outbox_event (
     sent_at         TIMESTAMP
 );
 CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);
+CREATE INDEX idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
+CREATE INDEX idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';
 -- ============================================================
 -- NODE KHOA SCHEMA (mẫu cho KT — đổi mã khoa cho node khác)
 -- ============================================================
@@ -404,6 +445,8 @@ CREATE TABLE outbox_event (
     sent_at         TIMESTAMP
 );
 CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);
+CREATE INDEX idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
+CREATE INDEX idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';
 -- ============================================================
 -- NODE KHOA SCHEMA (mẫu cho CK — đổi mã khoa cho node khác)
 -- ============================================================
@@ -502,3 +545,5 @@ CREATE TABLE outbox_event (
     sent_at         TIMESTAMP
 );
 CREATE INDEX idx_outbox_status_created ON outbox_event(trang_thai, created_at);
+CREATE INDEX idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
+CREATE INDEX idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';

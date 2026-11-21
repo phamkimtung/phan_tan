@@ -6,6 +6,8 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
 
 const express = require('express');
 const { pools } = require('./config/db');
+const { initRedis, closeRedis } = require('../shared/redis');
+const prerequisiteCache = require('./services/prerequisiteCache');
 const {
     checkPrerequisites,
     checkPrerequisitesBatch,
@@ -72,6 +74,7 @@ app.get('/health', async (req, res) => {
         service: 'Evaluate Service',
         status: healthy ? 'UP' : 'DEGRADED',
         databases,
+        prerequisiteCache: prerequisiteCache.snapshot(),
     });
 });
 
@@ -148,10 +151,16 @@ const server = app.listen(port, () => {
 
 installHttpSafety(server);
 
+// Redis là L2 của cache tiên quyết (không bắt buộc). Nạp sẵn catalog để
+// request đầu tiên trong mùa đăng ký không phải chờ Shared DB.
+initRedis({ label: 'evaluate' }).catch(() => null);
+prerequisiteCache.preload(pools.shared);
+
 installProcessGuards({
     service: 'evaluate-service',
     server,
     onShutdown: async () => {
+        await closeRedis();
         await Promise.all(Object.values(pools).filter(Boolean).map(pool => pool.end()));
     },
 });

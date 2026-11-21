@@ -38,6 +38,8 @@ POST /api/registration/register
 │  - dedupe processed_event          │
 │  - upsert Shared DB                │
 │  - commit offset sau khi DB commit │
+│  - lỗi quá SYNC_MAX_RETRIES        │
+│      └─> <topic>.dlq + dead_letter │
 └──────────────┬─────────────────────┘
                ▼
         Shared DB: dang_ky_hoc_phan
@@ -205,14 +207,109 @@ WHERE dang_ky_hoc_phan.last_event_id IS NULL
 - `KAFKA_CONSUMER_NAME` là tên consumer dùng trong khóa dedupe `processed_event`;
   đổi tên này tương đương tạo một "consumer logic" mới và sẽ xử lý lại event.
 
-### 4.6. Message hỏng
+### 4.6. Message hỏng và DLQ
 
-- JSON không hợp lệ → log, tăng `stats.invalid`, **commit offset** để không kẹt partition.
-- Event thiếu `ma_sv`/`ma_lop` hoặc trạng thái không hợp lệ → lỗi `INVALID_EVENT`,
-  cũng được commit.
-- Lỗi DB tạm thời → retry tối đa `SYNC_MAX_RETRIES` lần với exponential backoff;
-  hết lượt thì **không commit**, consumer dừng và được khởi động lại sau
-  `SYNC_RESTART_DELAY_MS`.
+Mục tiêu: **một event hỏng không được chặn cả partition**. Sau khi đã thử
+`SYNC_MAX_RETRIES` lần (hoặc gặp lỗi không thể retry), consumer chuyển event
+sang Dead Letter Queue rồi commit offset để chạy tiếp.
+
+| Tình huống | Xử lý |
+|---|---|
+| `message.value` rỗng | Commit offset, bỏ qua |
+| JSON không parse được | Publish sang `<topic>.dlq` (`reason=INVALID_JSON`) rồi commit |
+| Thiếu `ma_sv`/`ma_lop`, trạng thái sai | `INVALID_EVENT` → DLQ rồi commit |
+| Lỗi DB tạm thời | Retry exponential backoff tối đa `SYNC_MAX_RETRIES` lần |
+| Hết lượt retry | DLQ (`reason=MAX_RETRIES`) rồi commit |
+| Không publish được DLQ | **Không commit**, ném lỗi để consumer restart và thử lại |
+
+Quy trình publish DLQ:
+
+1. Gửi message sang topic `<topic>.dlq` (cùng suffix cấu hình qua
+   `KAFKA_DLQ_TOPIC_SUFFIX`, mặc định `.dlq`). Key vẫn là `ma_sv` nên giữ được
+   thứ tự theo sinh viên.
+2. Payload DLQ = payload gốc + object `_dlq` chứa `reason`, `error_message`,
+   `attempts`, `source_topic`, `source_partition`, `source_offset`, `consumer`,
+   `failed_at`. Với JSON hỏng, giữ nguyên chuỗi gốc ở `_dlq.raw_value`.
+3. Ghi 1 dòng vào bảng `dead_letter_event` trên Shared DB để đếm/audit.
+4. Chỉ sau khi publish DLQ thành công mới commit offset.
+
+Vì bước publish DLQ là điều kiện tiên quyết của commit, event không bị mất:
+hoặc được xử lý, hoặc nằm trong topic DLQ. Nếu bảng `dead_letter_event` lỗi,
+consumer vẫn commit (event đã an toàn ở Kafka) và chỉ log cảnh báo.
+
+Topic DLQ được tạo cùng topic nguồn bởi `npm run kafka:topics`:
+
+```text
+node-cntt-events.dlq
+node-kt-events.dlq
+node-ck-events.dlq
+```
+
+### 4.7. Đếm và audit DLQ
+
+Bảng `dead_letter_event` (migration `002_dlq.sql`):
+
+```sql
+CREATE TABLE dead_letter_event (
+    id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_topic      VARCHAR(200) NOT NULL,
+    source_partition  INT,
+    source_offset     BIGINT,
+    dlq_topic         VARCHAR(200) NOT NULL,
+    consumer          VARCHAR(100) NOT NULL,
+    event_id          BIGINT,
+    source_node       VARCHAR(50),
+    ma_sv             VARCHAR(20),
+    ma_lhp            VARCHAR(30),
+    event_type        VARCHAR(50),
+    reason            VARCHAR(50) NOT NULL,   -- INVALID_JSON | INVALID_EVENT | NON_RETRYABLE | MAX_RETRIES
+    error_message     TEXT,
+    attempts          INT NOT NULL DEFAULT 0,
+    payload           JSONB,
+    failed_at         TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    replayed_at       TIMESTAMP,
+    UNIQUE (source_topic, source_partition, source_offset, consumer)
+);
+```
+
+View `dlq_stats` tổng hợp nhanh:
+
+```sql
+SELECT * FROM dlq_stats ORDER BY so_event DESC;
+```
+
+Endpoint `GET http://localhost:3005/dlq/stats?limit=20` trả tổng số event, thống
+kê theo topic/lý do và danh sách gần nhất. Health check cũng có `consumer.dlq`
+(đếm trong phiên chạy hiện tại).
+
+### 4.8. Dọn outbox đã publish
+
+Outbox Publisher tự dọn event `SENT` cũ để bảng không phình mãi:
+
+```sql
+DELETE FROM outbox_event
+WHERE id IN (
+    SELECT id
+    FROM outbox_event
+    WHERE trang_thai = 'SENT'
+      AND sent_at IS NOT NULL
+      AND sent_at < CURRENT_TIMESTAMP - (7 * INTERVAL '1 day')
+    ORDER BY id
+    LIMIT 1000
+);
+```
+
+- Chỉ xóa `trang_thai = 'SENT'` (đã publish). `PENDING`/`FAILED` **không** bị xóa.
+- Chạy theo batch nhỏ (`OUTBOX_CLEANUP_BATCH_SIZE`), tối đa
+  `OUTBOX_CLEANUP_MAX_BATCHES` batch mỗi vòng.
+- Mặc định giữ `OUTBOX_RETENTION_DAYS=7` ngày, quét mỗi
+  `OUTBOX_CLEANUP_INTERVAL_MS` (6 giờ) và chạy ngay 1 lần khi publisher khởi động.
+- Tắt bằng `OUTBOX_CLEANUP_ENABLED=false`.
+- Có thể chạy tay/cron: `npm run cleanup:outbox` (thêm `--dry-run` để chỉ đếm).
+
+Schema dùng `trang_thai='SENT'` + `sent_at`; nếu DB cũ của bạn dùng
+`PUBLISHED`/`published_at`, hãy đổi tên cột/giá trị trong
+`registration-service/services/outboxCleanup.js` cho khớp.
 
 ## 5. Cài đặt
 
@@ -227,20 +324,21 @@ npm run migrate:shared
 npm run kafka:topics
 ```
 
-`npm run migrate:shared` chạy `sync-service/migrations/001_shared_sync.sql`
-(idempotent). Script tạo:
+`npm run migrate:shared` chạy **toàn bộ** file trong `sync-service/migrations/`
+theo thứ tự tên (idempotent):
 
-- bảng `dang_ky_hoc_phan` với PK `(ma_sv, ma_lhp)`;
-- các cột `ma_khoa`, `hoc_ky`, `nam_hoc`, `thoi_gian_huy`, `source_node`,
-  `last_event_id`, `synced_at` nếu bảng đã tồn tại từ trước;
-- unique index `uq_shared_dang_ky_sv_lhp`;
-- bảng `processed_event`.
+- `001_shared_sync.sql`: bảng `dang_ky_hoc_phan` với PK `(ma_sv, ma_lhp)`;
+  các cột `ma_khoa`, `hoc_ky`, `nam_hoc`, `thoi_gian_huy`, `source_node`,
+  `last_event_id`, `synced_at` nếu bảng đã tồn tại từ trước; unique index
+  `uq_shared_dang_ky_sv_lhp`; bảng `processed_event`.
+- `002_dlq.sql`: bảng `dead_letter_event`, các index và view `dlq_stats`.
 
-`npm run kafka:topics` tạo các topic từ `getSyncTopics()`:
+`npm run kafka:topics` tạo các topic từ `getAllSyncTopics()` (cả topic nguồn và
+topic DLQ):
 
-- `node-cntt-events`
-- `node-kt-events`
-- `node-ck-events`
+- `node-cntt-events`, `node-cntt-events.dlq`
+- `node-kt-events`, `node-kt-events.dlq`
+- `node-ck-events`, `node-ck-events.dlq`
 
 Mặc định 3 partition, replication factor 1; override bằng `KAFKA_TOPIC_PARTITIONS`
 và `KAFKA_TOPIC_REPLICATION_FACTOR`. Có thể đổi tên từng topic bằng
@@ -266,6 +364,19 @@ KAFKA_FROM_BEGINNING=true
 
 OUTBOX_POLL_INTERVAL_MS=2000
 OUTBOX_BATCH_SIZE=50
+
+# Cleanup outbox đã publish
+OUTBOX_CLEANUP_ENABLED=true
+OUTBOX_RETENTION_DAYS=7
+OUTBOX_CLEANUP_INTERVAL_MS=21600000
+OUTBOX_CLEANUP_BATCH_SIZE=1000
+OUTBOX_CLEANUP_MAX_BATCHES=20
+
+# DLQ
+KAFKA_DLQ_TOPIC_SUFFIX=.dlq
+SYNC_MAX_RETRIES=5
+SYNC_RETRY_BASE_MS=500
+SYNC_RESTART_DELAY_MS=5000
 ```
 
 `ca.pem` lấy từ Aiven Console. File `*.pem` đã nằm trong `.gitignore`, không commit.
@@ -284,6 +395,8 @@ Health check:
 - `GET http://localhost:3005/health` — trạng thái consumer + Shared DB.
   Trả `200` khi Shared DB `ok` và consumer đang chạy (hoặc Kafka chưa cấu hình);
   ngược lại `503` với `status: "DEGRADED"`.
+- `GET http://localhost:3005/dlq/stats` — tổng số event DLQ, thống kê theo
+  topic/lý do và danh sách gần nhất (`?limit=20`).
 - `GET http://localhost:3001/health` — Node CNTT, gồm `databases`, `kafka`,
   `redis`, `outboxPending`.
 - `GET http://localhost:3001/health/live` — chỉ kiểm tra process Node.
@@ -326,6 +439,19 @@ LIMIT 20;
 
 -- Event đã xử lý (dedupe)
 SELECT * FROM processed_event ORDER BY processed_at DESC LIMIT 20;
+
+-- Event hỏng đã vào DLQ (mới nhất)
+SELECT id, source_topic, reason, event_id, ma_sv, ma_lhp,
+       attempts, error_message, failed_at, replayed_at
+FROM dead_letter_event
+ORDER BY id DESC
+LIMIT 20;
+
+-- Đếm DLQ theo topic/lý do
+SELECT * FROM dlq_stats ORDER BY so_event DESC;
+
+-- Event SENT còn giữ lại (sẽ bị cleanup khi quá hạn)
+SELECT COUNT(*) FROM outbox_event WHERE trang_thai = 'SENT';
 ```
 
 Độ trễ đồng bộ mặc định khoảng `OUTBOX_POLL_INTERVAL_MS` (2 giây) cộng thời gian consumer.
@@ -343,7 +469,109 @@ npm run test:sync
 # 6/6 ĐẠT: map COURSE_*, payload lồng nhau, lỗi thiếu ma_sv/trạng thái sai
 ```
 
-## 9. Xử lý sự cố
+## 9. Vận hành: đối soát, backfill, DLQ và cleanup
+
+### 9.1. Đối soát drift Node DB ↔ Shared DB
+
+```powershell
+npm run audit:drift
+npm run audit:drift -- --node=CNTT
+npm run audit:drift -- --json
+```
+
+Script `scripts/audit-drift.js` chỉ đọc, so sánh bảng `dang_ky_hoc_phan` của
+từng Node với Shared DB theo khóa nghiệp vụ **`ma_sv` + `ma_lop` +
+`trang_thai`**:
+
+- Node có thể có nhiều dòng lịch sử cho cùng `(ma_sv, ma_lop)` (hủy rồi đăng ký
+  lại); script lấy dòng mới nhất (`id` lớn nhất) làm trạng thái hiện tại.
+- In từng dòng lệch:
+  - `[LỆCH TRẠNG THÁI] ma_sv=... | ma_lop=... | node=PENDING | shared=CONFIRMED`
+  - `[THIẾU Ở SHARED] ...`
+  - `[CHỈ CÓ Ở SHARED] ...`
+- In tổng kết số khớp/lệch. Exit code `1` nếu có drift (dùng được trong CI/cron);
+  thêm `--no-fail` để luôn exit `0`.
+- `--json` xuất JSON để đưa vào dashboard/alert.
+
+Drift là bình thường trong khoảng eventual-consistency (vài giây). Drift kéo dài
+mới là sự cố: kiểm tra consumer lag, DLQ và outbox `PENDING`.
+
+### 9.2. Backfill Shared DB
+
+```powershell
+npm run backfill:shared                    # ghi thật
+npm run backfill:shared -- --dry-run       # chỉ đọc + rollback
+npm run backfill:shared -- --node=CNTT,KT
+npm run backfill:shared -- --batch=500
+npm run backfill:shared -- --force         # Node DB thắng, bỏ qua guard
+```
+
+Script `scripts/backfill-shared.js`:
+
+1. Đọc **toàn bộ** trạng thái hiện tại của `dang_ky_hoc_phan` trên từng Node
+   (1 dòng mới nhất / `ma_sv` + `ma_lop`), kèm `ma_mon`, `ma_khoa` từ
+   `lop_hoc_phan`.2. Upsert sang Shared DB theo `(ma_sv, ma_lhp)` bằng `ON CONFLICT ... DO UPDATE`.
+   Chạy lại nhiều lần cho cùng kết quả (idempotent).
+3. `last_event_id` của mỗi dòng lấy từ `MAX(outbox_event.id)` cùng `ma_gd`
+   (index `idx_outbox_aggregate`). Nhờ vậy:
+   - event cũ đến muộn không đè dữ liệu vừa backfill;
+   - event mới hơn vẫn được consumer áp dụng;
+   - không cần tắt consumer khi backfill.
+   Mặc định `ON CONFLICT` chỉ UPDATE khi `last_event_id` của Node không cũ hơn
+   bản ghi Shared, nên event vừa được consumer áp dụng trong lúc backfill đang
+   chạy sẽ không bị ghi đè. Dùng `--force` nếu muốn Node DB thắng tuyệt đối.
+4. `--dry-run` chạy đúng câu upsert trong transaction rồi `ROLLBACK`, nên kiểm
+   tra được cả SQL lẫn số dòng mà không thay đổi dữ liệu.
+
+Chạy `npm run migrate:reg` trước để có index `idx_outbox_aggregate` (migration
+`005`) giúp bước lấy `MAX(outbox_event.id)` theo `ma_gd` nhanh hơn.
+
+Nên chạy `audit:drift` trước và sau backfill. Backfill ghi đè Shared DB theo
+trạng thái hiện tại của Node (Node DB là nguồn sự thật), vì vậy nếu một event
+mới đang bay giữa lúc đọc Node và lúc ghi Shared, consumer vẫn áp dụng event đó
+sau cùng nhờ `last_event_id`.
+
+### 9.3. DLQ: kiểm tra và replay
+
+```powershell
+# Xem thống kê + 20 event gần nhất
+Invoke-RestMethod http://localhost:3005/dlq/stats?limit=20
+
+# Hoặc query trực tiếp
+# SELECT * FROM dlq_stats ORDER BY so_event DESC;
+
+# Phát lại event DLQ về topic nguồn
+npm run replay:dlq -- --dry-run
+npm run replay:dlq -- --limit=20
+npm run replay:dlq -- --id=42
+npm run replay:dlq -- --topic=node-cntt-events
+```
+
+`scripts/replay-dlq.js` publish lại payload gốc (bỏ object `_dlq`) về
+`source_topic`, giữ key `ma_sv`, rồi đánh dấu `replayed_at`. Consumer dedupe bằng
+`processed_event`, nên event đã xử lý sẽ bị bỏ qua; event chưa xử lý sẽ được áp
+dụng bình thường.
+
+Lưu ý khi vận hành:
+
+- DLQ đầy thường do lỗi schema/payload hoặc Shared DB lỗi kéo dài. Nếu lỗi hạ
+  tầng (DB sập), event sẽ vào DLQ sau `SYNC_MAX_RETRIES` lần; sửa nguyên nhân
+  rồi replay.
+- Nếu publish DLQ cũng lỗi (Kafka down), consumer **không commit**, dừng và tự
+  khởi động lại sau `SYNC_RESTART_DELAY_MS`; event không bị mất.
+- Có thể tăng `SYNC_MAX_RETRIES` nếu muốn chịu lỗi DB lâu hơn trước khi DLQ.
+
+### 9.4. Cleanup outbox
+
+Xem mục 4.8. Chạy tay:
+
+```powershell
+npm run cleanup:outbox -- --dry-run
+npm run cleanup:outbox
+npm run cleanup:outbox -- --node=CNTT --days=14
+```
+
+## 10. Xử lý sự cố
 
 | Hiện tượng | Kiểm tra |
 |---|---|
@@ -354,21 +582,34 @@ npm run test:sync
 | Consumer dừng sau lỗi DB | Xem log `[Sync]`, kiểm tra `SHARED_DB_URL`; consumer tự khởi động lại sau 5 giây |
 | Muốn đồng bộ lại từ đầu | Đặt `KAFKA_FROM_BEGINNING=true` **và** xóa offset đã commit (hoặc dùng consumer group mới), rồi xóa `processed_event` của consumer tương ứng |
 | Đổi tên consumer | `KAFKA_CONSUMER_NAME` là một phần khóa dedupe; đổi tên sẽ xử lý lại toàn bộ event |
+| Partition bị kẹt vì 1 event hỏng | Kiểm tra `GET :3005/dlq/stats`; event phải nằm ở `<topic>.dlq` + `dead_letter_event`, không còn chặn offset |
+| DLQ tăng liên tục | Xem `reason`/`error_message`; sửa payload/schema hoặc DB rồi `npm run replay:dlq` |
+| Outbox phình to | `npm run cleanup:outbox -- --dry-run`; kiểm tra `OUTBOX_RETENTION_DAYS`, `OUTBOX_CLEANUP_ENABLED` |
+| Shared DB lệch Node DB | `npm run audit:drift`, sau đó `npm run backfill:shared -- --dry-run` rồi chạy thật |
 
 `KAFKA_FROM_BEGINNING=true` chỉ có tác dụng khi consumer **chưa có offset đã commit**;
 nếu đã có offset, Kafka tiếp tục từ offset đó.
 
-## 10. File liên quan
+## 11. File liên quan
 
 | File | Vai trò |
 |---|---|
 | `registration-service/controllers/registrationController.js` | Ghi nghiệp vụ + outbox trong cùng transaction |
-| `registration-service/services/outboxPublisher.js` | Quét outbox, publish Kafka, đánh dấu `SENT` |
+| `registration-service/services/outboxPublisher.js` | Quét outbox, publish Kafka, đánh dấu `SENT`, chạy cleanup định kỳ |
+| `registration-service/services/outboxCleanup.js` | Xóa event `SENT` quá `OUTBOX_RETENTION_DAYS` theo batch |
+| `registration-service/migrations/005_outbox_cleanup_index.sql` | Index cho cleanup outbox + backfill theo `ma_gd` |
 | `registration-service/config/kafka.js` | Producer, topic theo node, SSL/SASL |
-| `sync-service/services/syncConsumer.js` | Consumer, retry, commit offset, restart |
+| `sync-service/services/syncConsumer.js` | Consumer, retry, DLQ, commit offset, restart |
+| `sync-service/services/dlq.js` | Publish `<topic>.dlq` + ghi `dead_letter_event` |
 | `sync-service/services/registrationProjection.js` | Chuẩn hóa event, dedupe, upsert read-model |
 | `sync-service/migrations/001_shared_sync.sql` | Bảng read-model + `processed_event` |
-| `sync-service/config/kafka.js` | Consumer group, danh sách topic |
-| `sync-service/server.js` | Health check + khởi động consumer |
-| `sync-service/create-topics.js` | Tạo topic |
+| `sync-service/migrations/002_dlq.sql` | Bảng `dead_letter_event` + view `dlq_stats` |
+| `sync-service/config/kafka.js` | Consumer group, producer DLQ, danh sách topic |
+| `sync-service/server.js` | Health check, `GET /dlq/stats`, khởi động consumer |
+| `sync-service/create-topics.js` | Tạo topic nguồn + topic DLQ |
 | `sync-service/tests/registrationProjection.test.js` | Unit test normalize/map event |
+| `sync-service/tests/dlq.test.js` | Unit test payload/record DLQ |
+| `scripts/audit-drift.js` | Đối soát Node DB ↔ Shared DB (chỉ đọc) |
+| `scripts/backfill-shared.js` | Backfill idempotent Node DB → Shared DB |
+| `scripts/cleanup-outbox.js` | Dọn outbox thủ công/qua cron |
+| `scripts/replay-dlq.js` | Phát lại event DLQ về topic nguồn |

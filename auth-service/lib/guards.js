@@ -46,7 +46,7 @@ function rateLimit({ scope, limit, windowSec, keyFn }) {
     return async (req, res, next) => {
         let id;
         try {
-            id = keyFn ? keyFn(req) : (req.session?.user?.ma_sv || req.ip);
+            id = keyFn ? keyFn(req) : (req.authUser?.ma_sv || req.ip);
         } catch {
             id = req.ip;
         }

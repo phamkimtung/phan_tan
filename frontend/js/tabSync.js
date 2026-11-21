@@ -3,10 +3,14 @@
 // Đồng bộ nhẹ giữa các tab của CÙNG một trình duyệt.
 //
 // Vì sao cần:
-//   - 2 tab dùng chung cookie session, nhưng mỗi tab giữ một bản dữ liệu
-//     riêng (danh sách lớp, sĩ số, trạng thái đăng ký). Tab A đăng ký xong
-//     thì tab B vẫn hiển thị dữ liệu cũ.
+//   - 2 tab của CÙNG một tài khoản giữ một bản dữ liệu riêng (danh sách lớp,
+//     sĩ số, trạng thái đăng ký). Tab A đăng ký xong thì tab B vẫn hiển thị
+//     dữ liệu cũ.
 //   - Nếu cả 2 tab cùng bấm thao tác, người dùng dễ gặp lỗi khó hiểu.
+//
+// Lưu ý: mỗi tab có token phiên riêng (xem authClient.js), nên 2 tab đăng nhập
+// 2 sinh viên khác nhau không dùng chung danh tính. Thông báo broadcast có kèm
+// maSv để tab của sinh viên khác bỏ qua.
 //
 // Lưu ý: đây chỉ là lớp HỖ TRỢ UX. Tính đúng đắn dữ liệu vẫn do server
 // bảo đảm (khóa theo tài khoản ở Gateway + Redis + transaction DB).

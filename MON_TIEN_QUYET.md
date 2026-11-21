@@ -99,7 +99,8 @@ Môn không có dòng nào trong `dieu_kien_tien_quyet` → không bị chặn.
 
 ### 3.2. Cách lấy điểm
 
-Query dùng `LEFT JOIN LATERAL` trên `ket_qua_hoc_tap`:
+Điểm được gom theo `(ma_sv, ma_mon)` từ `ket_qua_hoc_tap` (một query cho
+toàn bộ môn của sinh viên, sau đó cache lại):
 
 - `diem_so` = điểm cao nhất trong các dòng có `trang_thai = 'DAT'`;
 - `diem_cao_nhat` = điểm cao nhất trong **mọi** dòng;
@@ -120,7 +121,7 @@ Hệ quả cần biết:
 | `findUnmetPrerequisites(...)` | Lọc ra các điều kiện chưa đạt |
 | `describeRequirement(...)` | Trả chi tiết cho UI: mã môn, tên, ngưỡng, điểm, đã đạt chưa |
 | `checkPrerequisites(pool, input)` | Kiểm tra **một** môn (dùng khi đăng ký/xác nhận) |
-| `checkPrerequisitesBatch(pool, input)` | Kiểm tra **nhiều** môn bằng **một query** (dùng cho UI) |
+| `checkPrerequisitesBatch(pool, input)` | Kiểm tra **nhiều** môn trong một lần nạp catalog + điểm |
 
 `checkPrerequisites` yêu cầu đủ `ma_sv`, `ma_mon`, `hoc_ky`, `nam_hoc` (chuỗi không rỗng),
 nếu thiếu trả lỗi `400`.
@@ -132,6 +133,15 @@ nếu thiếu trả lỗi `400`.
 - mỗi `target` phải có `ma_mon`;
 - tự bỏ trùng theo `ma_mon` (giữ học kỳ/năm học của lần xuất hiện đầu tiên);
 - trả kết quả cho **mọi** target, kể cả môn không có điều kiện (mảng `requirements` rỗng).
+
+### 3.4. Cache khi mùa đăng ký cao điểm
+
+`services/prerequisiteCache.js` cache catalog quy tắc (mặc định 300 giây) và
+điểm của từng sinh viên (mặc định 60 giây) trong RAM + Redis. Nhờ vậy nhiều
+lần check của cùng một sinh viên không tạo thêm query Shared DB. Khi giảng
+viên lưu điểm, `saveGrade` xóa cache của sinh viên đó ngay. Nếu Shared DB lỗi,
+Evaluate dùng bản cache cũ tối đa `PREREQ_CACHE_STALE_IF_ERROR_SEC` giây rồi
+mới fail-closed. Tắt cache để debug bằng `PREREQ_CACHE_ENABLED=false`.
 
 ## 4. Luồng đăng ký (server là chốt chặn cuối)
 

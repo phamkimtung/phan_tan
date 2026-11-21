@@ -1,0 +1,24 @@
+# Không đưa secret / artefact local vào image
+.env
+.env.*
+!.env.example
+**/.env
+**/node_modules
+.git
+.gitignore
+npm-debug.log*
+*.log
+stack-start.log
+tunnel.log
+
+# Tài liệu, test, script không cần trong runtime image
+**/tests
+**/test
+scripts
+docs
+*.md
+db.txt
+
+# File tạm của OS
+Thumbs.db
+.DS_Store

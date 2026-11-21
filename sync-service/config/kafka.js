@@ -13,7 +13,11 @@ const BROKERS = (process.env.KAFKA_BOOTSTRAP_SERVERS || '')
 const ENABLED = BROKERS.length > 0;
 const CLIENT_ID = process.env.KAFKA_SYNC_CLIENT_ID || 'shared-db-sync-service';
 
+const DLQ_TOPIC_SUFFIX = process.env.KAFKA_DLQ_TOPIC_SUFFIX || '.dlq';
+
 let kafka = null;
+let producer = null;
+let producerPromise = null;
 
 function resolveCaCertificate() {
     if (process.env.KAFKA_CA_CERT) {
@@ -104,6 +108,69 @@ function getSyncTopics() {
         || `${process.env.KAFKA_TOPIC_PREFIX || 'node'}-${node.toLowerCase()}-events`);
 }
 
+// DLQ là topic "anh em" cùng partition/key với topic nguồn: <topic>.dlq
+function getDlqTopic(topic) {
+    return `${topic}${DLQ_TOPIC_SUFFIX}`;
+}
+
+function getDlqTopics(topics = getSyncTopics()) {
+    return topics.map(getDlqTopic);
+}
+
+// Gồm cả topic nguồn và topic DLQ tương ứng.
+function getAllSyncTopics() {
+    const topics = getSyncTopics();
+    return [...topics, ...getDlqTopics(topics)];
+}
+
+async function getProducer() {
+    if (!ENABLED) return null;
+    if (producer) return producer;
+    if (producerPromise) return producerPromise;
+
+    producerPromise = (async () => {
+        const instance = getKafka().producer({
+            allowAutoTopicCreation: String(process.env.KAFKA_ALLOW_AUTO_TOPIC_CREATION).toLowerCase() === 'true',
+        });
+        await instance.connect();
+        producer = instance;
+        console.log('[Kafka][Sync] Producer connected');
+        return instance;
+    })();
+
+    try {
+        return await producerPromise;
+    } catch (err) {
+        producerPromise = null;
+        throw err;
+    }
+}
+
+// Publish 1 message (dùng cho DLQ). Key giữ nguyên để cùng SV vào cùng partition.
+async function publishEvent(topic, payload, key) {
+    const activeProducer = await getProducer();
+    if (!activeProducer) return { skipped: true };
+
+    await activeProducer.send({
+        topic,
+        messages: [{
+            key: key ? String(key) : null,
+            value: JSON.stringify(payload),
+        }],
+    });
+    return { skipped: false };
+}
+
+async function disconnectProducer() {
+    const instance = producer;
+    producer = null;
+    producerPromise = null;
+    if (instance) {
+        await instance.disconnect().catch(() => {});
+    }
+}
+
+
 function createConsumer() {
     if (!ENABLED) return null;
     return getKafka().consumer({
@@ -120,9 +187,16 @@ function createAdmin() {
 
 module.exports = {
     ENABLED,
+    DLQ_TOPIC_SUFFIX,
     isKafkaEnabled: () => ENABLED,
     getKafka,
     createConsumer,
     createAdmin,
+    getProducer,
+    publishEvent,
+    disconnectProducer,
     getSyncTopics,
+    getDlqTopic,
+    getDlqTopics,
+    getAllSyncTopics,
 };

@@ -1,3 +1,5 @@
+const { invalidateStudent } = require('./prerequisiteCache');
+
 const NODE_NAMES = ['CNTT', 'KT', 'CK'];
 
 function validateGradeInput(body = {}) {
@@ -200,6 +202,10 @@ async function saveGrade(pools, body) {
         score,
         resultStatus,
     ]);
+
+    // Điểm vừa đổi -> bỏ cache tiên quyết của sinh viên để lần check sau
+    // đọc lại từ Shared DB, tránh dùng trạng thái DAT/KHONG_DAT cũ.
+    await invalidateStudent(enrollment.ma_sv);
 
     return {
         ok: true,

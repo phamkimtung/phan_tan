@@ -2,6 +2,13 @@
 document.addEventListener('DOMContentLoaded', async () => {
     // Đồng bộ giữa các tab của cùng trình duyệt (xem frontend/js/tabSync.js).
     const tabSync = window.XLinkTabSync;
+
+    // Mọi request API gửi kèm token của TAB hiện tại. Nhờ vậy 2 tab đăng nhập
+    // 2 sinh viên khác nhau vẫn giữ đúng danh tính (xem js/authClient.js).
+    const authFetch = window.XLinkAuth
+        ? window.XLinkAuth.authFetch
+        : (...args) => window.fetch(...args);
+
     const redirectToLogin = (reason) => {
         const suffix = reason ? `?reason=${encodeURIComponent(reason)}` : '';
         window.location.href = `/login.html${suffix}`;
@@ -11,15 +18,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         redirectToLogin('session-expired');
         return true;
     };
-
-    if (tabSync) {
-        tabSync.subscribe(message => {
-            // Tab khác vừa đăng xuất -> session dùng chung đã bị hủy.
-            if (message.type === 'session-ended') {
-                redirectToLogin('logged-out-other-tab');
-            }
-        });
-    }
 
     function formatDate(val) {
         return val ? new Date(val).toLocaleString('vi-VN') : '—';
@@ -90,7 +88,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     try {
-        const res = await fetch('/api/me');
+        const res = await authFetch('/api/me');
         if (!res.ok) {
             window.location.href = '/login.html';
             return;
@@ -138,7 +136,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const adminBox = document.getElementById('adminBox');
         if (me.vai_tro === 'ADMIN' && adminBox) {
             adminBox.style.display = 'block';
-            const adminRes = await fetch('/api/accounts');
+            const adminRes = await authFetch('/api/accounts');
             if (adminRes.ok) {
                 const list = await adminRes.json();
                 const accountTableBody = document.getElementById('accountTableBody');
@@ -214,7 +212,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         async function loadStudents() {
             studentsTableBody.innerHTML = '<tr><td colspan="3" class="empty-cell">Đang tải danh sách sinh viên...</td></tr>';
             try {
-                const response = await fetch('/api/grades');
+                const response = await authFetch('/api/grades');
                 const result = await response.json();
                 if (!response.ok) throw new Error(result.error || 'Không thể tải danh sách sinh viên.');
 
@@ -251,7 +249,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             coursesHint.textContent = 'Đang tải các môn tiên quyết sinh viên đã xác nhận đăng ký...';
             coursesTableBody.innerHTML = '<tr><td colspan="5" class="empty-cell">Đang tải các môn tiên quyết...</td></tr>';
             try {
-                const response = await fetch(
+                const response = await authFetch(
                     `/api/grades/${encodeURIComponent(studentId)}/prerequisite-courses`
                 );
                 const result = await response.json();
@@ -320,7 +318,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             const button = form.querySelector('button[type="submit"]');
             button.disabled = true;
             try {
-                const response = await fetch('/api/grades', {
+                const response = await authFetch('/api/grades', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -407,7 +405,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         // hiển thị lỗi khó hiểu cho người dùng.
         const actionLockName = `registration:${maSv || 'anonymous'}`;
         const notifyOtherTabs = (maLop) => {
-            if (tabSync) tabSync.broadcast('registration-changed', { maLop });
+            // Kèm maSv để tab của SINH VIÊN KHÁC bỏ qua thông báo này.
+            if (tabSync) tabSync.broadcast('registration-changed', { maLop, maSv });
         };
 
         // Khi còn hold PENDING, tự làm mới định kỳ để hàng "Đang giữ chỗ"
@@ -426,6 +425,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (tabSync) {
             tabSync.subscribe(message => {
                 if (message.type !== 'registration-changed') return;
+                // Chỉ làm mới khi thông báo đến từ cùng một sinh viên.
+                const affected = message.payload?.maSv;
+                if (affected && maSv && affected !== maSv) return;
                 showAlert('Dữ liệu vừa được cập nhật từ tab khác. Đang làm mới...');
                 loadRegistrationData();
             });
@@ -704,7 +706,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         async function loadRegistrationData() {
             try {
                 if (periodBadge) {
-                    const periodRes = await fetch('/api/registration/periods');
+                    const periodRes = await authFetch('/api/registration/periods');
                     if (periodRes.ok) {
                         const periods = await periodRes.json();
                         const active = periods.find(p => p.trang_thai === 'DANG_MO') || periods[0];
@@ -716,7 +718,7 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 if (myClassesTbody || editableClassesTbody || openClassesTbody) {
-                    const myRes = await fetch('/api/registration/my-classes');
+                    const myRes = await authFetch('/api/registration/my-classes');
                     collectDegraded(myRes);
                     if (myRes.ok) {
                         const myClasses = await myRes.json();
@@ -762,14 +764,14 @@ document.addEventListener('DOMContentLoaded', async () => {
                 }
 
                 if (openClassesTbody) {
-                    const openRes = await fetch('/api/registration/classes');
+                    const openRes = await authFetch('/api/registration/classes');
                     collectDegraded(openRes);
 
                     // Tải trạng thái tiên quyết (best-effort). Nếu không tải
                     // được, UI không khoá nút — server vẫn là chốt chặn cuối
                     // và sẽ từ chối nếu sinh viên chưa đủ điều kiện.
                     try {
-                        const prereqRes = await fetch('/api/registration/prerequisites');
+                        const prereqRes = await authFetch('/api/registration/prerequisites');
                         if (prereqRes.ok) {
                             const prereqData = await prereqRes.json();
                             prerequisiteBySubject = new Map(
@@ -819,7 +821,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 button.disabled = true;
                 try {
-                    const response = await fetch('/api/registration/cancel', {
+                    const response = await authFetch('/api/registration/cancel', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ ma_lop: maLop })
@@ -853,7 +855,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 btnConfirmAll.disabled = true;
                 try {
-                    const response = await fetch('/api/registration/confirm-all', { method: 'POST' });
+                    const response = await authFetch('/api/registration/confirm-all', { method: 'POST' });
                     if (needsLogin(response)) return;
                     const result = await response.json();
                     if (response.ok) {
@@ -904,7 +906,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
                 button.disabled = true;
                 try {
-                    const response = await fetch('/api/registration/register', {
+                    const response = await authFetch('/api/registration/register', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ ma_lop: maLop })
@@ -993,10 +995,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     const btnLogout = document.getElementById('btnLogout');
     if (btnLogout) {
         btnLogout.addEventListener('click', async () => {
-            try { await fetch('/api/logout', { method: 'POST' }); }
+            try { await authFetch('/api/logout', { method: 'POST' }); }
             finally {
-                // Session dùng chung: tab khác cũng phải về trang đăng nhập.
-                if (tabSync) tabSync.broadcast('session-ended');
+                // Chỉ kết thúc phiên của TAB này. Tab khác (có thể đang đăng
+                // nhập sinh viên khác) giữ nguyên token riêng của nó.
+                if (window.XLinkAuth) window.XLinkAuth.clearToken();
                 window.location.href = '/login.html';
             }
         });

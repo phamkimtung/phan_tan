@@ -12,10 +12,12 @@ for (const p of candidateModules) {
 
 const { Pool } = require('pg');
 
+const sslEnabled = String(process.env.PG_SSL || 'true').toLowerCase() !== 'false';
+
 // Giới hạn pool để tránh "connection storm" lên Neon khi traffic tăng vọt.
 // Neon của mỗi node chỉ nên nhận một số kết nối nhất định từ mỗi process.
 const pgOpts = {
-    ssl: { rejectUnauthorized: false },
+    ...(sslEnabled ? { ssl: { rejectUnauthorized: false } } : {}),
     max: Number(process.env.PG_POOL_MAX || 10),
     idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS || 30000),
     connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 5000),
@@ -38,27 +40,11 @@ const pool = nodeConnectionString
     ? new Pool({ connectionString: nodeConnectionString, ...pgOpts })
     : null;
 
-// (Giữ lại các export cũ cho tương thích ngược, không ảnh hưởng)
-const pools = {
-    shared: process.env.SHARED_DB_URL
-        ? new Pool({ connectionString: process.env.SHARED_DB_URL, ...pgOpts }) : null,
-    cntt: process.env.NODE_CNTT_URL
-        ? new Pool({ connectionString: process.env.NODE_CNTT_URL, ...pgOpts }) : null,
-    kt: process.env.NODE_KT_URL
-        ? new Pool({ connectionString: process.env.NODE_KT_URL, ...pgOpts }) : null,
-    ck: process.env.NODE_CK_URL
-        ? new Pool({ connectionString: process.env.NODE_CK_URL, ...pgOpts }) : null,
-};
-
-const nodePoolByKhoa = {
-    CNTT: pools.cntt || pools.shared,
-    KT: pools.kt || pools.shared,
-    CK: pools.ck || pools.shared,
-};
-
+// Mỗi process node CHỈ sở hữu DB của chính nó. Node không query Shared DB
+// hay DB của khoa khác, nên không tạo pool cho chúng: mỗi pool thừa là
+// thêm kết nối treo lên Neon (3 node × 4 pool × 10 conn = rất dễ chạm
+// giới hạn kết nối của gói Neon).
 module.exports = {
-    pool,          // ← cái controller cần
-    NODE_NAME,     // ← cái controller cần
-    pools,
-    nodePoolByKhoa,
+    pool,          // ← pool DB của node hiện tại
+    NODE_NAME,
 };

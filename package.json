@@ -17,10 +17,11 @@
     "start:ck-extra": "cross-env NODE_NAME=CK PORT=3023 BACKGROUND_JOBS_ENABLED=false node registration-service/server.js",
     "start:extra": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:cntt-extra\" \"npm run start:kt-extra\" \"npm run start:ck-extra\"",
     "start:reg": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:cntt\" \"npm run start:kt\" \"npm run start:ck\"",
-    "start:standby": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:cntt-standby\" \"npm run start:kt-standby\" \"npm run start:ck-standby\"",
-    "start:reg-queue": "cross-env REGISTRATION_QUEUE_WORKER_ENABLED=true node registration-service/queueWorker.js",
-    "start:core": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:auth\" \"npm run start:evaluate\" \"npm run start:sync\" \"npm run start:reg\" \"npm run start:reg-queue\"",
-    "start": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:auth\" \"npm run start:evaluate\" \"npm run start:sync\" \"npm run start:reg\" \"npm run start:standby\" \"npm run start:reg-queue\"",
+"start:standby": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:cntt-standby\" \"npm run start:kt-standby\" \"npm run start:ck-standby\"",
+"start:reg-queue": "cross-env REGISTRATION_QUEUE_WORKER_ENABLED=true node registration-service/queueWorker.js",
+"start:core": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:auth\" \"npm run start:evaluate\" \"npm run start:sync\" \"npm run start:reg\" \"npm run start:reg-queue\"",
+"start": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:auth\" \"npm run start:evaluate\" \"npm run start:sync\" \"npm run start:reg\" \"npm run start:standby\" \"npm run start:reg-queue\"",
+"tunnel": "cloudflared tunnel --url http://localhost:3000 --no-autoupdate",
     "dev:auth": "node --watch auth-service/server.js",
     "dev:evaluate": "node --watch evaluate-service/server.js",
     "dev:sync": "node --watch sync-service/server.js",
@@ -34,6 +35,7 @@
     "migrate:reg": "cross-env NODE_NAME=CNTT node registration-service/migrate.js && cross-env NODE_NAME=KT node registration-service/migrate.js && cross-env NODE_NAME=CK node registration-service/migrate.js",
     "kafka:topics": "node sync-service/create-topics.js",
     "test:sync": "node --test sync-service/tests",
+    "test:scripts": "node --test scripts/tests",
     "test:reg": "node --test registration-service/tests",
     "test:auth": "node --test auth-service/tests",
     "test:evaluate": "node --test evaluate-service/tests",
@@ -46,9 +48,20 @@
     "audit:slots": "node scripts/audit-slots.js",
     "audit:concurrency": "node scripts/audit-concurrency-safety.js",
     "audit:prereq": "node scripts/audit-prerequisites.js",
+    "audit:drift": "node scripts/audit-drift.js",
+    "backfill:shared": "node scripts/backfill-shared.js",
+    "cleanup:outbox": "node scripts/cleanup-outbox.js",
+    "replay:dlq": "node scripts/replay-dlq.js",
     "fix:slots": "node scripts/fix-slots.js",
     "fix:slots:apply": "node scripts/fix-slots.js --apply",
-    "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js"
+    "init:reg-db": "cross-env NODE_NAME=CNTT node registration-service/init-db.js && cross-env NODE_NAME=KT node registration-service/init-db.js && cross-env NODE_NAME=CK node registration-service/init-db.js",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f",
+    "test:docker:up": "docker compose -f docker-compose.test.yml up --build -d",
+    "test:docker:down": "docker compose -f docker-compose.test.yml down -v",
+    "test:docker:integration": "powershell -ExecutionPolicy Bypass -File scripts/test-integration.ps1",
+    "test:docker:crash": "powershell -File scripts/test-node-crash.ps1"
   },
   "keywords": [
     "microservices",
@@ -60,8 +73,11 @@
   "author": "",
   "license": "ISC",
   "devDependencies": {
+    "bcryptjs": "^3.0.3",
     "concurrently": "^10.0.6",
-    "cross-env": "^10.1.0"
+    "cross-env": "^10.1.0",
+    "dotenv": "^16.6.1",
+    "pg": "^8.23.1"
   },
   "dependencies": {
     "redis": "^4.7.0"

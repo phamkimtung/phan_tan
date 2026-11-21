@@ -21,11 +21,12 @@ Tài liệu này phản ánh đúng code và dữ liệu đang có trong repo. C
 
 ```text
 Browser (HTML/CSS/JS thuần)
-  │ HTTP + session cookie
+  │ HTTP + token phiên theo tab (Authorization: Bearer)
+  │ (cookie session chỉ còn là dự phòng cho client cũ)
   ▼
 auth-service / API Gateway (port 3000)
   ├── phục vụ frontend/
-  ├── đăng nhập, session, phân quyền ADMIN / GIANG_VIEN
+  ├── đăng nhập, token phiên theo tab, phân quyền ADMIN / GIANG_VIEN
   ├── aggregator lớp học từ 3 Node
   ├── kiểm tra điều kiện tiên quyết qua Evaluate Service
   └── router đăng ký / xác nhận / huỷ tới Node sở hữu lớp
@@ -39,7 +40,7 @@ sync-service     (port 3005): Kafka consumer, ghi read-model sang Shared DB
 Shared DB (NeonDB): tài khoản, sinh viên, khoa, môn học, đợt đăng ký,
                     điều kiện tiên quyết, kết quả học tập, read-model đăng ký
 Kafka (Aiven)     : node-cntt-events, node-kt-events, node-ck-events
-Redis (Upstash)   : bộ đếm slot, khóa theo tài khoản, cache đọc, rate limit
+Redis (Upstash)   : bộ đếm slot, khóa theo tài khoản, cache đọc, cache tiên quyết, rate limit
 ```
 
 **Nguyên tắc dữ liệu:**
@@ -76,8 +77,9 @@ lucky-wizard/
 │   ├── migrations/002_concurrency_safety.sql
 │   ├── migrations/003_lost_update_deadlock.sql
 │   ├── migrations/004_hold_expiry.sql
+│   ├── migrations/005_outbox_cleanup_index.sql
 │   ├── routes/registrationRoutes.js
-│   ├── services/{holdExpiry,outboxPublisher,slotReconciler}.js
+│   ├── services/{holdExpiry,outboxCleanup,outboxPublisher,slotReconciler}.js
 │   ├── tests/{concurrency,lock}.test.js
 │   ├── init-db.js                        # Nạp dữ liệu mẫu theo NODE_NAME
 │   ├── migrate.js                        # Chạy migration cho Node DB
@@ -91,8 +93,8 @@ lucky-wizard/
 │
 ├── sync-service/                         # Kafka consumer -> Shared DB (3005)
 │   ├── config/{db,env,kafka}.js
-│   ├── migrations/001_shared_sync.sql
-│   ├── services/{registrationProjection,syncConsumer}.js
+│   ├── migrations/{001_shared_sync,002_dlq}.sql
+│   ├── services/{dlq,registrationProjection,syncConsumer}.js
 │   ├── tests/
 │   ├── migrate.js
 │   ├── create-topics.js
@@ -116,6 +118,10 @@ lucky-wizard/
 │   ├── audit-slots.js
 │   ├── audit-concurrency-safety.js
 │   ├── audit-prerequisites.js
+│   ├── audit-drift.js                    # Đối soát Node DB ↔ Shared DB
+│   ├── backfill-shared.js                # Backfill idempotent sang Shared DB
+│   ├── cleanup-outbox.js                 # Dọn outbox SENT quá hạn
+│   ├── replay-dlq.js                     # Phát lại event DLQ
 │   ├── fix-slots.js
 │   ├── verify-slot-lock.js
 │   ├── verify-lock-safety.js
@@ -162,17 +168,18 @@ Các nhóm biến quan trọng (xem đầy đủ trong `.env.example`):
 |---|---|---|
 | Database | `SHARED_DB_URL`, `NODE_CNTT_URL`, `NODE_KT_URL`, `NODE_CK_URL` | 4 connection string Neon |
 | Redis | `UPSTASH_REDIS_URL`, `REDIS_ENABLED`, `REDIS_CMD_TIMEOUT_MS` | Redis lỗi → fail-open về DB |
-| Slot/cache | `SLOT_COUNTER_TTL_SEC`, `SLOT_RECONCILE_INTERVAL_MS`, `READ_CACHE_TTL_SEC`, `CLASS_META_TTL_SEC` | TTL bộ đếm 6 giờ; cache đọc 2 giây |
+| Slot/cache | `SLOT_COUNTER_TTL_SEC`, `SLOT_RECONCILE_INTERVAL_MS`, `READ_CACHE_TTL_SEC`, `CLASS_META_TTL_SEC`, `PERIOD_CACHE_TTL_SEC`, `COURSES_CACHE_TTL_SEC` | TTL bộ đếm 6 giờ; cache đọc 2 giây; catalog Gateway 30–60 giây |
+| Cache tiên quyết | `PREREQ_CACHE_ENABLED`, `PREREQ_CATALOG_TTL_SEC`, `PREREQ_STUDENT_TTL_SEC`, `PREREQ_CACHE_STALE_IF_ERROR_SEC`, `PREREQ_CACHE_MAX_ENTRIES`, `PREREQ_CACHE_LOAD_CONCURRENCY` | Evaluate cache catalog 300 giây, điểm SV 60 giây; invalidate khi chấm điểm; bulkhead 10 query |
 | Giữ chỗ | `HOLD_TTL_MINUTES`, `HOLD_EXPIRY_ENABLED`, `HOLD_EXPIRY_SWEEP_INTERVAL_MS`, `HOLD_EXPIRY_BATCH_SIZE` | PENDING tự hủy sau 5 phút; quét mỗi 15 giây |
 | Khóa | `STUDENT_LOCK_TTL_MS`, `STUDENT_LOCK_WAIT_MS`, `GATEWAY_LOCK_TTL_MS`, `GATEWAY_LOCK_WAIT_MS`, `LOCK_RETRY_MS` | Khóa Node và khóa Gateway |
 | Node/Gateway | `NODE_READ_TIMEOUT_MS`, `NODE_WRITE_TIMEOUT_MS`, `EVALUATE_TIMEOUT_MS`, `PREREQUISITE_TIMEOUT_MS`, `GATEWAY_REQUEST_TIMEOUT_MS` | Timeout từng bước |
 | Circuit breaker | `NODE_BREAKER_FAILURES`, `NODE_BREAKER_OPEN_MS`, `NODE_BREAKER_HALF_OPEN_MAX` | Mở mạch sau 5 lỗi, thử lại sau 10 giây |
 | Chống quá tải | `REGISTER_RATE_LIMIT`, `WRITE_RATE_LIMIT`, `REGISTER_RATE_WINDOW_SEC`, `REGISTER_MAX_INFLIGHT` | 5 lần/10 giây; 200 request ghi đồng thời |
 | Crash safety | `NODE_CLIENT_MAX_INFLIGHT`, `REQUEST_TIMEOUT_MS`, `SHUTDOWN_TIMEOUT_MS`, `HTTP_REQUEST_TIMEOUT_MS`, `HTTP_HEADERS_TIMEOUT_MS` | Bulkhead 32 lời gọi/service |
-| DB pool | `PG_POOL_MAX`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS`, `PG_QUERY_TIMEOUT_MS` | Mỗi process mở pool riêng |
+| DB pool | `PG_POOL_MAX`, `PG_POOL_MAX_SYNC`, `PG_CONNECT_TIMEOUT_MS`, `PG_IDLE_TIMEOUT_MS`, `PG_STATEMENT_TIMEOUT_MS`, `PG_QUERY_TIMEOUT_MS` | Mỗi process mở pool riêng; Sync mặc định 5 |
 | DB locking | `DB_LOCK_TIMEOUT_MS`, `DB_STATEMENT_TIMEOUT_MS`, `DEADLOCK_RETRY_MAX`, `DEADLOCK_RETRY_BASE_MS`, `DB_ADVISORY_LOCK` | Retry `40P01/40001/55P03` |
 | Kafka | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_USER`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM`, `KAFKA_SSL`, `KAFKA_CA_CERT_PATH`, `KAFKA_TOPIC_PREFIX`, `KAFKA_CONSUMER_GROUP`, `KAFKA_CONSUMER_NAME`, `KAFKA_FROM_BEGINNING` | Topic `node-*-events` |
-| Outbox/sync | `OUTBOX_POLL_INTERVAL_MS`, `OUTBOX_BATCH_SIZE`, `SHARED_SYNC_MODE`, `SYNC_SERVICE_PORT`, `SYNC_MAX_RETRIES`, `SYNC_RETRY_BASE_MS`, `SYNC_RESTART_DELAY_MS` | `kafka` / `sync` / `dual` |
+| Outbox/sync | `OUTBOX_POLL_INTERVAL_MS`, `OUTBOX_BATCH_SIZE`, `OUTBOX_CLEANUP_ENABLED`, `OUTBOX_RETENTION_DAYS`, `OUTBOX_CLEANUP_INTERVAL_MS`, `SHARED_SYNC_MODE`, `SYNC_SERVICE_PORT`, `SYNC_MAX_RETRIES`, `SYNC_RETRY_BASE_MS`, `SYNC_RESTART_DELAY_MS`, `KAFKA_DLQ_TOPIC_SUFFIX` | `kafka` / `sync` / `dual` |
 | Ports | `AUTH_SERVICE_PORT`, `EVALUATE_SERVICE_PORT`, `SYNC_SERVICE_PORT` | Node dùng `PORT` do npm scripts gán |
 
 Lưu ý:
@@ -249,7 +256,7 @@ npm start
 
 | Tiến trình | Port | Vai trò |
 |---|---:|---|
-| `auth-service` | 3000 | Gateway, session, aggregator, frontend |
+| `auth-service` | 3000 | Gateway, xác thực token/session, aggregator, frontend |
 | `registration-service` CNTT | 3001 | Node DB CNTT |
 | `registration-service` KT | 3002 | Node DB KT |
 | `registration-service` CK | 3003 | Node DB CK |
@@ -316,10 +323,14 @@ Chỉ dùng cho môi trường phát triển.
 | `npm run dev:auth` / `dev:evaluate` / `dev:sync` / `dev:reg` | Watch từng nhóm |
 | `npm run seed` | Nạp dữ liệu nền Shared DB |
 | `npm run init:reg-db` | Nạp dữ liệu mẫu 3 Node DB |
-| `npm run migrate:shared` | Migration read-model + `processed_event` trên Shared DB |
-| `npm run migrate:reg` | Migration 002 + 003 + 004 trên 3 Node DB |
-| `npm run kafka:topics` | Tạo topic `node-*-events` |
+| `npm run migrate:shared` | Migration read-model + `processed_event` + DLQ trên Shared DB |
+| `npm run migrate:reg` | Migration 002 + 003 + 004 + 005 trên 3 Node DB |
+| `npm run kafka:topics` | Tạo topic `node-*-events` và `<topic>.dlq` |
 | `npm run audit:slots` | Audit trùng/oversell/lệch sĩ số (chỉ đọc) |
+| `npm run audit:drift` | Đối soát Node DB ↔ Shared DB (chỉ đọc) |
+| `npm run backfill:shared` | Backfill Node DB → Shared DB (idempotent, `--dry-run`) |
+| `npm run cleanup:outbox` | Dọn outbox `SENT` quá hạn (mặc định 7 ngày) |
+| `npm run replay:dlq` | Phát lại event DLQ về topic nguồn |
 | `npm run audit:concurrency` | Audit cột `version`, trigger, cặp cột sĩ số (chỉ đọc) |
 | `npm run audit:prereq` | Audit điều kiện tiên quyết và kết quả học tập thật (chỉ đọc) |
 | `npm run fix:slots` | Chạy thử sửa dữ liệu slot |
@@ -330,27 +341,35 @@ Chỉ dùng cho môi trường phát triển.
 | `npm run verify:failover` | Kiểm chứng timeout/circuit breaker/bulkhead |
 | `npm run verify:crash` | Chạy 12 test runtime: process guard, error handler, deadline, probe |
 | `npm run test:auth` | 8 test: timeout, breaker, bulkhead |
-| `npm run test:evaluate` | 12 test: tiên quyết, batch, chấm điểm |
+| `npm run test:evaluate` | 14 test: tiên quyết, batch, cache/invalidate, chấm điểm |
 | `npm run test:reg` | 7 test: retry deadlock, khóa Redis |
 | `npm run test:runtime` | 12 test: process guard, error handler, deadline, probe |
-| `npm run test:sync` | 6 test: chuẩn hóa event |
+| `npm run test:sync` | 10 test: chuẩn hóa event + DLQ |
+| `npm run test:scripts` | 6 test: drift + SQL backfill |
 
 ---
 
 ## 9. API
 
 Tất cả endpoint nghiệp vụ đi qua Gateway `http://localhost:3000` và yêu cầu
-session, trừ khi ghi chú khác.
+đăng nhập, trừ khi ghi chú khác. Client gửi token của tab qua header
+`Authorization: Bearer <token>`; nếu không có header, Gateway fallback cookie
+session để tương thích ngược.
 
 ### 9.1. Xác thực / tài khoản
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
-| `POST` | `/api/login` | `{ "username": "...", "password": "..." }` |
-| `POST` | `/api/logout` | Hủy session |
+| `POST` | `/api/login` | `{ "username": "...", "password": "..." }`; trả `token` + `user` |
+| `POST` | `/api/logout` | Đăng xuất tab hiện tại (client xóa token; không phá tab khác) |
 | `GET` | `/api/me` | Tài khoản hiện tại |
 | `GET` | `/api/accounts` | Danh sách tài khoản (ADMIN) |
 | `GET` | `/api/khoa` | Danh sách khoa |
+
+**Phiên theo tab:** mỗi tab lưu token riêng trong `sessionStorage` và gửi qua
+header `Authorization`. Vì vậy có thể đăng nhập 2 sinh viên khác nhau ở 2 tab
+mà không ghi đè nhau. Token ký HMAC-SHA256 bằng `SESSION_SECRET`, hết hạn sau
+`AUTH_TOKEN_TTL_SEC` giây (mặc định 24 giờ).
 
 ### 9.2. Đăng ký học phần (Gateway)
 
@@ -403,13 +422,14 @@ xác thực người dùng.
 | `GET` | `/api/evaluate/grades` | Danh sách lớp đã xác nhận + điểm hiện có |
 | `POST` | `/api/evaluate/grades` | Lưu/sửa điểm |
 | `POST` | `/api/evaluate/prerequisites/check` | Kiểm tra **một** môn |
-| `POST` | `/api/evaluate/prerequisites/check-batch` | Kiểm tra **nhiều** môn trong một query |
+| `POST` | `/api/evaluate/prerequisites/check-batch` | Kiểm tra **nhiều** môn trong một lần (cache-backed) |
 
 ### 9.6. Sync Service (3005)
 
 | Method | Endpoint | Mô tả |
 |---|---|---|
 | `GET` | `/health` | Shared DB, Kafka enabled, trạng thái consumer |
+| `GET` | `/dlq/stats` | Tổng event DLQ + thống kê theo topic/lý do |
 | `GET` | `/health/live` | Liveness |
 
 ---
@@ -422,8 +442,9 @@ xác thực người dùng.
 3. Gateway đọc `my-classes` từ **cả 3 Node** để kiểm tra trùng lịch. Một node
    không phản hồi → `503 NODE_UNAVAILABLE`, **không ghi gì** (fail-closed).
 4. Gateway lấy đúng lớp đích (`GET /classes/:ma_lop`) và gọi Evaluate kiểm tra
-   tiên quyết. Thiếu điều kiện → `400 PREREQUISITE_NOT_MET`. Evaluate lỗi/timeout
-   → không ghi.
+   tiên quyết. Evaluate đọc catalog + điểm SV từ cache (L1 RAM + L2 Redis),
+   Shared DB chỉ bị gọi khi cache miss/hết hạn. Thiếu điều kiện →
+   `400 PREREQUISITE_NOT_MET`. Evaluate lỗi/timeout → không ghi.
 5. Gateway gọi Node sở hữu lớp. Node giữ slot bằng Lua Redis (nếu có), rồi mở
    transaction PostgreSQL:
    - `pg_advisory_xact_lock` theo mã SV;
@@ -439,8 +460,9 @@ xác thực người dùng.
    quá `han_giu_cho` bị compare-and-set sang `CANCELLED`, hoàn slot DB + Redis,
    xóa cache và phát `COURSE_CANCELLED`. `my-classes` cũng lọc bỏ hold quá hạn
    nên UI không hiển thị hold đã chết.
-8. `confirm-all` kiểm tra lại tiên quyết cho toàn bộ lớp `PENDING`, gọi
-   `confirm-batch` trên từng Node. Node chỉ chuyển `PENDING → CONFIRMED` khi
+8. `confirm-all` kiểm tra lại tiên quyết cho toàn bộ lớp `PENDING` bằng một
+   lần `check-batch`, rồi gọi `confirm-batch` trên từng Node. Node chỉ chuyển
+   `PENDING → CONFIRMED` khi
    `han_giu_cho` vẫn còn hiệu lực; hold quá hạn bị hủy và trả
    `409 HOLD_EXPIRED` (hoặc xác nhận một phần kèm `ma_lop_het_han`).
 9. `cancel` dùng compare-and-set trạng thái, hoàn slot đúng một lần và phát
@@ -455,10 +477,11 @@ xác thực người dùng.
 
 ```powershell
 npm run test:runtime      # 12/12
-npm run test:auth         # 8/8
-npm run test:evaluate     # 12/12
+npm run test:auth         # 13/13
+npm run test:evaluate     # 14/14
 npm run test:reg          # 7/7
-npm run test:sync         # 6/6
+npm run test:sync         # 10/10
+npm run test:scripts      # 6/6
 
 npm run verify:failover   # timeout, breaker, bulkhead
 npm run verify:crash      # 12 test runtime (gồm process guard)
@@ -487,7 +510,7 @@ curl http://localhost:3005/health
 
 | Hiện tượng | Nguyên nhân thường gặp | Cách xử lý |
 |---|---|---|
-| `401` khi gọi API | Chưa đăng nhập / session hết hạn | Đăng nhập lại |
+| `401` khi gọi API | Chưa đăng nhập / token hết hạn hoặc không hợp lệ | Đăng nhập lại; tab tự xóa token và về trang đăng nhập |
 | `403` khi đăng ký | Tài khoản không phải sinh viên | Dùng tài khoản `SINH_VIEN` |
 | `409 CLASS_FULL` | Lớp hết chỗ (Redis hoặc DB) | Chọn lớp khác |
 | `409 ALREADY_HELD` | Đã giữ chỗ lớp này | Xác nhận hoặc hủy lớp cũ |
@@ -503,6 +526,8 @@ curl http://localhost:3005/health
 | `504 GATEWAY_TIMEOUT` / `UPSTREAM_TIMEOUT` | Service không phản hồi trong hạn | Kiểm tra service và timeout |
 | `/api/health` có `degraded: true` | Node/DB/Evaluate/Redis lỗi | Xem mục tương ứng trong response |
 | Không đồng bộ Shared DB | Kafka/Sync Service lỗi | Xem `GET :3005/health`, outbox `PENDING` |
+| Event hỏng chặn partition | DLQ | `GET :3005/dlq/stats`, bảng `dead_letter_event`, topic `<topic>.dlq` |
+| Shared DB lệch Node DB | Drift tích lũy | `npm run audit:drift` rồi `npm run backfill:shared` |
 
 Chi tiết nguyên nhân và cách xử lý từng nhóm sự cố nằm trong các tài liệu
 `CHONG_*.md` và `KAFKA_SYNC.md`.
