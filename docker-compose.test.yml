@@ -1,0 +1,312 @@
+# docker-compose.test.yml
+# Stack test local: PostgreSQL + Redis + Kafka + toàn bộ microservices
+# KHÔNG phụ thuộc cloud services (Neon, Upstash, Aiven)
+#
+# Cách dùng:
+#   docker compose -f docker-compose.test.yml up --build -d
+#   powershell -File scripts/test-integration.ps1
+#   powershell -File scripts/test-node-crash.ps1
+#   docker compose -f docker-compose.test.yml down -v
+
+name: lucky-wizard-test
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: lucky-wizard-stack:test
+  restart: "no"
+  init: true
+  networks:
+    - lw-test
+  logging:
+    driver: json-file
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  # ==================== INFRASTRUCTURE ====================
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: lw-test-pg
+    environment:
+      POSTGRES_USER: testuser
+      POSTGRES_PASSWORD: testpass
+      POSTGRES_DB: postgres
+    ports:
+      - "15432:5432"
+    volumes:
+      - ./docker/init-test-db:/docker-entrypoint-initdb.d:ro
+      - pg-test-data:/var/lib/postgresql/data
+    networks:
+      - lw-test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U testuser"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: lw-test-redis
+    ports:
+      - "16379:6379"
+    networks:
+      - lw-test
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: lw-test-kafka
+    environment:
+      # Apache Kafka KRaft mode
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+    ports:
+      - "9094:9094"
+    networks:
+      - lw-test
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  # ==================== APPLICATION SERVICES ====================
+
+  auth:
+    <<: *app
+    container_name: lw-test-auth
+    command: ["node", "auth-service/server.js"]
+    environment:
+      NODE_ENV: test
+      AUTH_SERVICE_PORT: "3000"
+      EVALUATE_SERVICE_URL: "http://evaluate:3004"
+      NODE_CNTT_URL_INTERNAL: "http://node-cntt:3001"
+      NODE_KT_URL_INTERNAL: "http://node-kt:3002"
+      NODE_CK_URL_INTERNAL: "http://node-ck:3003"
+      SHARED_DB_URL: "postgresql://testuser:testpass@postgres:5432/shared_db"
+      PG_SSL: "false"
+      SESSION_SECRET: "test-session-secret-not-for-production"
+      # Redis local (không SSL)
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      # Kafka tắt SSL/SASL cho local
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      SHARED_SYNC_MODE: "kafka"
+      # Timeout nhanh cho test
+      NODE_READ_TIMEOUT_MS: "2000"
+      NODE_WRITE_TIMEOUT_MS: "5000"
+      EVALUATE_TIMEOUT_MS: "2000"
+      GATEWAY_REQUEST_TIMEOUT_MS: "10000"
+      NODE_BREAKER_FAILURES: "3"
+      NODE_BREAKER_OPEN_MS: "5000"
+      HEALTH_PROBE_TIMEOUT_MS: "2000"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+    ports:
+      - "13000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      evaluate:
+        condition: service_started
+      node-cntt:
+        condition: service_started
+      node-kt:
+        condition: service_started
+      node-ck:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  evaluate:
+    <<: *app
+    container_name: lw-test-evaluate
+    command: ["node", "evaluate-service/server.js"]
+    environment:
+      NODE_ENV: test
+      EVALUATE_SERVICE_PORT: "3004"
+      SHARED_DB_URL: "postgresql://testuser:testpass@postgres:5432/shared_db"
+      NODE_CNTT_URL: "postgresql://testuser:testpass@postgres:5432/node_cntt"
+      NODE_KT_URL: "postgresql://testuser:testpass@postgres:5432/node_kt"
+      NODE_CK_URL: "postgresql://testuser:testpass@postgres:5432/node_ck"
+      PG_SSL: "false"
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3004/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  node-cntt:
+    <<: *app
+    container_name: lw-test-node-cntt
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_ENV: test
+      NODE_NAME: CNTT
+      PORT: "3001"
+      NODE_CNTT_URL: "postgresql://testuser:testpass@postgres:5432/node_cntt"
+      PG_SSL: "false"
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      OUTBOX_POLL_INTERVAL_MS: "1000"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  node-kt:
+    <<: *app
+    container_name: lw-test-node-kt
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_ENV: test
+      NODE_NAME: KT
+      PORT: "3002"
+      NODE_KT_URL: "postgresql://testuser:testpass@postgres:5432/node_kt"
+      PG_SSL: "false"
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      OUTBOX_POLL_INTERVAL_MS: "1000"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  node-ck:
+    <<: *app
+    container_name: lw-test-node-ck
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_ENV: test
+      NODE_NAME: CK
+      PORT: "3003"
+      NODE_CK_URL: "postgresql://testuser:testpass@postgres:5432/node_ck"
+      PG_SSL: "false"
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      OUTBOX_POLL_INTERVAL_MS: "1000"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  sync:
+    <<: *app
+    container_name: lw-test-sync
+    command: ["node", "sync-service/server.js"]
+    environment:
+      NODE_ENV: test
+      SYNC_SERVICE_PORT: "3005"
+      SHARED_DB_URL: "postgresql://testuser:testpass@postgres:5432/shared_db"
+      PG_SSL: "false"
+      UPSTASH_REDIS_URL: ""
+      REDIS_URL: "redis://redis:6379"
+      REDIS_ENABLED: "true"
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      KAFKA_FROM_BEGINNING: "true"
+      PG_CONNECT_TIMEOUT_MS: "3000"
+      SYNC_MAX_RETRIES: "3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3005/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+networks:
+  lw-test:
+    name: lw-test
+
+volumes:
+  pg-test-data:

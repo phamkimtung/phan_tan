@@ -1,0 +1,124 @@
+name: lucky-wizard
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  image: lucky-wizard-stack:local
+  env_file:
+    - .env
+  restart: unless-stopped
+  init: true
+  networks:
+    - lucky-wizard
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  # ---------------- Gateway + frontend (cổng công khai duy nhất) ----------
+  auth:
+    <<: *app
+    container_name: lw-auth
+    command: ["node", "auth-service/server.js"]
+    environment:
+      AUTH_SERVICE_PORT: "3000"
+      EVALUATE_SERVICE_URL: "http://evaluate:3004"
+      NODE_CNTT_URL_INTERNAL: "http://node-cntt:3001"
+      NODE_KT_URL_INTERNAL: "http://node-kt:3002"
+      NODE_CK_URL_INTERNAL: "http://node-ck:3003"
+    ports:
+      - "3000:3000"
+    depends_on:
+      evaluate:
+        condition: service_started
+      node-cntt:
+        condition: service_started
+      node-kt:
+        condition: service_started
+      node-ck:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  # ---------------- Dịch vụ kiểm tra tiên quyết + chấm điểm --------------
+  evaluate:
+    <<: *app
+    container_name: lw-evaluate
+    command: ["node", "evaluate-service/server.js"]
+    environment:
+      EVALUATE_SERVICE_PORT: "3004"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3004/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ---------------- 3 Node khoa (mỗi node 1 DB riêng) ---------------------
+  node-cntt:
+    <<: *app
+    container_name: lw-node-cntt
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_NAME: CNTT
+      PORT: "3001"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  node-kt:
+    <<: *app
+    container_name: lw-node-kt
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_NAME: KT
+      PORT: "3002"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  node-ck:
+    <<: *app
+    container_name: lw-node-ck
+    command: ["node", "registration-service/server.js"]
+    environment:
+      NODE_NAME: CK
+      PORT: "3003"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  # ---------------- Đồng bộ Node khoa -> Shared DB qua Kafka --------------
+  # Chỉ được chạy DUY NHẤT 1 instance, nếu không sẽ chia partition.
+  sync:
+    <<: *app
+    container_name: lw-sync
+    command: ["node", "sync-service/server.js"]
+    environment:
+      SYNC_SERVICE_PORT: "3005"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3005/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+networks:
+  lucky-wizard:
+    name: lucky-wizard

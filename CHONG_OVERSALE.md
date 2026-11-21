@@ -161,6 +161,8 @@ không hiển thị hold đã chết.
 ### Lớp 6 — Cấu hình pool
 
 Mỗi process tạo pool riêng, mỗi pool có `max = PG_POOL_MAX` (mặc định 10).
+Riêng Sync Service dùng `PG_POOL_MAX_SYNC` (mặc định 5) vì chỉ có 1 pool ghi
+projection; nếu không đặt biến này thì Sync fallback về `PG_POOL_MAX`.
 Số **Pool instance** trong repo:
 
 | Process | Số pool | Ghi chú |
@@ -171,7 +173,8 @@ Số **Pool instance** trong repo:
 | Sync (`sync-service`) | 1 | Shared DB |
 | **Tổng** | **24** | 4 + 4 + 3 × 5 + 1 |
 
-Trần lý thuyết = `24 × PG_POOL_MAX` = **240 kết nối** khi `PG_POOL_MAX=10`.
+Trần lý thuyết = `23 × PG_POOL_MAX + PG_POOL_MAX_SYNC` = **235 kết nối** khi
+`PG_POOL_MAX=10` và `PG_POOL_MAX_SYNC=5`.
 Đây chỉ là **trần**, không phải số kết nối thường trực: pool mở kết nối lazily,
 health probe chỉ dùng 1 kết nối mỗi pool, và admission control giới hạn số request
 ghi đồng thời. Vì vậy **không dùng công thức "4 service × 10 = 40"**.
@@ -293,7 +296,8 @@ bị ảnh hưởng**.
 |---|---|
 | `REGISTER_MAX_INFLIGHT` | Tăng nếu Neon còn dư sức; giảm nếu thấy timeout |
 | `REGISTER_RATE_LIMIT` | Giảm khi mở đăng ký để chống spam |
-| `PG_POOL_MAX` | Giữ nhỏ (5–10/pool) với Neon; nhớ nhân với **24 pool** |
+| `PG_POOL_MAX` | Giữ nhỏ (5–10/pool) với Neon; nhớ nhân với **23 pool** (Sync dùng biến riêng) |
+| `PG_POOL_MAX_SYNC` | Pool riêng của Sync Service; mặc định `5`, thường không cần đổi |
 | `SLOT_RECONCILE_INTERVAL_MS` | Giảm nếu cần bộ đếm bám DB nhanh hơn |
 | `READ_CACHE_TTL_SEC` | Tăng nếu chấp nhận sĩ số hiển thị cũ hơn |
 | `SLOT_COUNTER_TTL_SEC` | Đủ dài hơn thời gian mở đăng ký |

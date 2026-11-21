@@ -3,10 +3,17 @@
 //
 // - autoCommit: false => chỉ commit offset SAU khi transaction DB thành công.
 // - Lỗi tạm thời: retry vài lần với exponential backoff.
-// - Message hỏng (JSON không hợp lệ): log rồi commit để không kẹt partition.
+// - Hết lượt retry hoặc message hỏng: publish sang <topic>.dlq rồi commit để
+//   không kẹt partition (xem services/dlq.js).
 const { sharedPool } = require('../config/db');
-const { createConsumer, getSyncTopics, isKafkaEnabled } = require('../config/kafka');
+const {
+    createConsumer,
+    disconnectProducer,
+    getSyncTopics,
+    isKafkaEnabled,
+} = require('../config/kafka');
 const { handleRegistrationEvent } = require('./registrationProjection');
+const { sendToDlq } = require('./dlq');
 
 const CONSUMER_NAME = process.env.KAFKA_CONSUMER_NAME || 'shared-db-sync';
 const MAX_RETRIES = Math.max(1, Number(process.env.SYNC_MAX_RETRIES || 5));
@@ -24,7 +31,9 @@ const stats = {
     duplicates: 0,
     invalid: 0,
     failed: 0,
+    dlq: 0,
     lastEventAt: null,
+    lastDlqAt: null,
     lastError: null,
     startedAt: null,
 };
@@ -44,6 +53,8 @@ async function withRetry(fn) {
             return await fn();
         } catch (err) {
             lastError = err;
+            // Ghi lại số lần đã thử để DLQ biết đây là lỗi hết lượt hay lỗi cứng.
+            err.attempts = attempt;
             if (err.retryable === false || attempt === MAX_RETRIES) break;
             const delay = RETRY_BASE_MS * (2 ** (attempt - 1));
             console.warn(
@@ -55,10 +66,42 @@ async function withRetry(fn) {
     throw lastError;
 }
 
+function nextOffset(message) {
+    return String(Number(message.offset) + 1);
+}
+
+async function commitOffset(topic, partition, message) {
+    await consumer.commitOffsets([{ topic, partition, offset: nextOffset(message) }]);
+}
+
+// Đẩy event hỏng sang <topic>.dlq + ghi bảng dead_letter_event.
+// Nếu publish DLQ lỗi thì ném ra ngoài => processMessage không commit offset.
+async function handleDeadLetter({ topic, partition, message, event, raw, reason, error, attempts }) {
+    const result = await sendToDlq({
+        topic,
+        partition,
+        message,
+        event,
+        raw,
+        reason,
+        error,
+        attempts,
+        consumer: CONSUMER_NAME,
+    });
+
+    stats.dlq += 1;
+    stats.lastDlqAt = new Date().toISOString();
+    stats.lastError = `DLQ ${reason}: ${error ? error.message : 'message không hợp lệ'}`;
+    console.error(
+        `[Sync][DLQ] ${topicLabel(topic)}#${message.offset} -> ${result.dlqTopic} (${reason})`
+    );
+    return result;
+}
+
 async function processMessage({ topic, partition, message }) {
     const raw = message.value ? message.value.toString() : '';
     if (!raw) {
-        await consumer.commitOffsets([{ topic, partition, offset: String(Number(message.offset) + 1) }]);
+        await commitOffset(topic, partition, message);
         return;
     }
 
@@ -67,59 +110,77 @@ async function processMessage({ topic, partition, message }) {
         event = JSON.parse(raw);
     } catch (err) {
         stats.invalid += 1;
-        stats.lastError = `JSON không hợp lệ tại ${topicLabel(topic)} offset ${message.offset}: ${err.message}`;
-        console.error(`[Sync][INVALID] ${stats.lastError}`);
-        // Message rác không thể sửa -> commit để tránh kẹt partition.
-        await consumer.commitOffsets([{ topic, partition, offset: String(Number(message.offset) + 1) }]);
+        // JSON rác không thể retry: đưa vào DLQ để giữ nguyên payload điều tra.
+        await handleDeadLetter({
+            topic,
+            partition,
+            message,
+            event: null,
+            raw,
+            reason: 'INVALID_JSON',
+            error: err,
+            attempts: 0,
+        });
+        await commitOffset(topic, partition, message);
         return;
     }
 
     stats.lastEventAt = new Date().toISOString();
 
+    let result;
     try {
-        const result = await withRetry(() =>
+        result = await withRetry(() =>
             handleRegistrationEvent(sharedPool, event, { consumer: CONSUMER_NAME })
         );
-
-        stats.processed += 1;
-        if (result.applied) {
-            stats.applied += 1;
-            console.log(
-                `[Sync] ${topicLabel(topic)}#${message.offset} `
-                + `${event.event_type || '?'} ${result.event.ma_sv}/${result.event.ma_lhp} -> ${result.event.trang_thai}`
-            );
-        } else {
-            stats.duplicates += 1;
-            console.log(
-                `[Sync] Bỏ qua event trùng ${event.event_type || '?'} `
-                + `#${event.event_id} (${result.event.ma_sv}/${result.event.ma_lhp})`
-            );
-        }
-
-        await consumer.commitOffsets([{
-            topic,
-            partition,
-            offset: String(Number(message.offset) + 1),
-        }]);
     } catch (err) {
-        if (err.code === 'INVALID_EVENT') {
-            stats.invalid += 1;
-            stats.lastError = err.message;
-            console.error(`[Sync][INVALID] ${topicLabel(topic)}#${message.offset}: ${err.message}`);
-            // Event sai schema: commit để không kẹt partition.
-            await consumer.commitOffsets([{
+        // Đã retry đủ SYNC_MAX_RETRIES (hoặc lỗi không retryable):
+        // chuyển sang DLQ thay vì để 1 event chặn cả partition.
+        const reason = err.code === 'INVALID_EVENT'
+            ? 'INVALID_EVENT'
+            : (err.retryable === false ? 'NON_RETRYABLE' : 'MAX_RETRIES');
+
+        if (reason === 'INVALID_EVENT') stats.invalid += 1;
+        else stats.failed += 1;
+
+        try {
+            await handleDeadLetter({
                 topic,
                 partition,
-                offset: String(Number(message.offset) + 1),
-            }]);
-            return;
+                message,
+                event,
+                raw,
+                reason,
+                error: err,
+                attempts: err.attempts || MAX_RETRIES,
+            });
+        } catch (dlqErr) {
+            stats.lastError = `Không publish được DLQ: ${dlqErr.message}`;
+            // Không commit: Kafka giao lại message để thử DLQ lần nữa.
+            throw dlqErr;
         }
 
-        stats.failed += 1;
-        stats.lastError = err.message;
-        // Không commit -> Kafka sẽ giao lại message sau khi consumer restart.
-        throw err;
+        await commitOffset(topic, partition, message);
+        return;
     }
+
+    // DB đã commit thành công. Commit offset có thể lỗi mạng; khi đó ném ra để
+    // consumer restart, event sẽ được giao lại và bị processed_event dedupe.
+    stats.processed += 1;
+    if (result.applied) {
+        stats.applied += 1;
+        console.log(
+            `[Sync] ${topicLabel(topic)}#${message.offset} `
+            + `${event.event_type || '?'} ${result.event.ma_sv}/${result.event.ma_lhp} -> ${result.event.trang_thai}`
+        );
+    } else {
+        stats.duplicates += 1;
+        console.log(
+            `[Sync] Bỏ qua event trùng ${event.event_type || '?'} `
+            + `#${event.event_id} (${result.event.ma_sv}/${result.event.ma_lhp})`
+        );
+    }
+
+    await commitOffset(topic, partition, message);
 }
 
 async function startSyncConsumer() {
@@ -191,6 +252,7 @@ async function stopSyncConsumer() {
         await consumer.disconnect().catch(() => {});
         consumer = null;
     }
+    await disconnectProducer();
     running = false;
 }
 

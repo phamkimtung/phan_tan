@@ -1,3 +1,8 @@
+const {
+    getCatalog,
+    getStudentGrades,
+} = require('./prerequisiteCache');
+
 function isRequirementMet(requirement, activeRegistrations, target) {
     const score = requirement.diem_so == null ? null : Number(requirement.diem_so);
     const threshold = Number(requirement.diem_toi_thieu ?? 0);
@@ -53,7 +58,30 @@ function formatPrerequisiteError(unmetRequirements) {
     return `Chưa đủ điều kiện tiên quyết: ${details.join('; ')}.`;
 }
 
-async function checkPrerequisites(sharedPool, input) {
+/**
+ * Ghép quy tắc tiên quyết với điểm đã đạt của sinh viên.
+ * Dữ liệu lấy từ cache read-model (xem prerequisiteCache.js), không query
+ * Shared DB cho từng môn nữa.
+ */
+function withStudentGrades(requirement, grades) {
+    const grade = grades[requirement.ma_mon_tien_quyet] || null;
+    return {
+        ...requirement,
+        diem_so: grade ? grade.diem_so : null,
+        diem_cao_nhat: grade ? grade.diem_cao_nhat : null,
+        trang_thai: grade ? grade.trang_thai : null,
+    };
+}
+
+async function loadContext(sharedPool, maSv, options = {}) {
+    const [catalog, grades] = await Promise.all([
+        getCatalog(sharedPool, options),
+        getStudentGrades(sharedPool, maSv, options),
+    ]);
+    return { catalog, grades };
+}
+
+async function checkPrerequisites(sharedPool, input, options = {}) {
     const { ma_sv: maSv, ma_mon: maMon, hoc_ky: hocKy, nam_hoc: namHoc } = input;
     if (![maSv, maMon, hocKy, namHoc].every(value => typeof value === 'string' && value.trim())) {
         const error = new Error('Thiếu mã sinh viên, mã môn, học kỳ hoặc năm học.');
@@ -65,31 +93,12 @@ async function checkPrerequisites(sharedPool, input) {
     const activeRegistrations = Array.isArray(input.active_registrations)
         ? input.active_registrations
         : [];
-    const result = await sharedPool.query(`
-        SELECT
-            dk.ma_mon_tien_quyet,
-            dk.loai,
-            dk.diem_toi_thieu,
-            mh.ten_mon,
-            ket_qua.diem_so,
-            ket_qua.diem_cao_nhat,
-            ket_qua.trang_thai
-        FROM dieu_kien_tien_quyet dk
-        LEFT JOIN danh_muc_mon_hoc mh ON mh.ma_mon = dk.ma_mon_tien_quyet
-        LEFT JOIN LATERAL (
-            SELECT
-                MAX(diem_so) FILTER (WHERE trang_thai = 'DAT') AS diem_so,
-                MAX(diem_so) AS diem_cao_nhat,
-                CASE WHEN BOOL_OR(trang_thai = 'DAT') THEN 'DAT'::varchar END AS trang_thai
-            FROM ket_qua_hoc_tap
-            WHERE ma_sv = $1
-              AND ma_mon = dk.ma_mon_tien_quyet
-        ) ket_qua ON TRUE
-        WHERE dk.ma_mon = $2
-    `, [maSv, maMon]);
+    const { catalog, grades } = await loadContext(sharedPool, maSv, options);
+    const requirements = (catalog.bySubject[maMon] || [])
+        .map(requirement => withStudentGrades(requirement, grades));
 
     const unmetRequirements = findUnmetPrerequisites(
-        result.rows,
+        requirements,
         activeRegistrations,
         target
     );
@@ -99,9 +108,9 @@ async function checkPrerequisites(sharedPool, input) {
     };
 }
 
-// Kiểm tra hàng loạt (một query cho nhiều môn) — dùng cho UI hiển thị
-// "đủ / thiếu điều kiện tiên quyết" mà không phải gọi N lần.
-async function checkPrerequisitesBatch(sharedPool, input = {}) {
+// Kiểm tra hàng loạt — dùng cho UI hiển thị "đủ / thiếu điều kiện tiên quyết"
+// và cho confirm-all. Catalog + điểm chỉ nạp một lần (thường trúng cache).
+async function checkPrerequisitesBatch(sharedPool, input = {}, options = {}) {
     const maSv = typeof input.ma_sv === 'string' ? input.ma_sv.trim() : '';
     if (!maSv) {
         const error = new Error('Thiếu mã sinh viên.');
@@ -139,43 +148,12 @@ async function checkPrerequisitesBatch(sharedPool, input = {}) {
     const activeRegistrations = Array.isArray(input.active_registrations)
         ? input.active_registrations
         : [];
-    const maMons = [...targets.keys()];
-
-    const result = await sharedPool.query(`
-        SELECT
-            dk.ma_mon,
-            dk.ma_mon_tien_quyet,
-            dk.loai,
-            dk.diem_toi_thieu,
-            mh.ten_mon,
-            ket_qua.diem_so,
-            ket_qua.diem_cao_nhat,
-            ket_qua.trang_thai
-        FROM dieu_kien_tien_quyet dk
-        LEFT JOIN danh_muc_mon_hoc mh ON mh.ma_mon = dk.ma_mon_tien_quyet
-        LEFT JOIN LATERAL (
-            SELECT
-                MAX(diem_so) FILTER (WHERE trang_thai = 'DAT') AS diem_so,
-                MAX(diem_so) AS diem_cao_nhat,
-                CASE WHEN BOOL_OR(trang_thai = 'DAT') THEN 'DAT'::varchar END AS trang_thai
-            FROM ket_qua_hoc_tap
-            WHERE ma_sv = $1
-              AND ma_mon = dk.ma_mon_tien_quyet
-        ) ket_qua ON TRUE
-        WHERE dk.ma_mon = ANY($2::varchar[])
-        ORDER BY dk.ma_mon, dk.ma_mon_tien_quyet
-    `, [maSv, maMons]);
-
-    const requirementsBySubject = new Map();
-    for (const row of result.rows) {
-        const list = requirementsBySubject.get(row.ma_mon) || [];
-        list.push(row);
-        requirementsBySubject.set(row.ma_mon, list);
-    }
+    const { catalog, grades } = await loadContext(sharedPool, maSv, options);
 
     const results = {};
     for (const target of targets.values()) {
-        const requirements = requirementsBySubject.get(target.ma_mon) || [];
+        const requirements = (catalog.bySubject[target.ma_mon] || [])
+            .map(requirement => withStudentGrades(requirement, grades));
         const unmet = findUnmetPrerequisites(requirements, activeRegistrations, target);
         results[target.ma_mon] = {
             eligible: unmet.length === 0,

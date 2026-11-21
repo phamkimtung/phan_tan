@@ -51,6 +51,7 @@ async function main() {
         '002_concurrency_safety.sql',
         '003_lost_update_deadlock.sql',
         '004_hold_expiry.sql',
+        '005_outbox_cleanup_index.sql',
     ];
 
     for (const file of migrationFiles) {

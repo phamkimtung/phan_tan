@@ -158,12 +158,65 @@ function normalizeArray(payload) {
     return [];
 }
 
+// Cache đọc catalog Shared DB (đợt đăng ký, môn học) trong Redis.
+// Redis lỗi -> đọc thẳng DB; dữ liệu chỉ để hiển thị/lọc nên TTL ngắn là đủ.
+async function cachedSharedRead(key, ttlSec, loader) {
+    const redis = getRedis();
+    if (redis) {
+        try {
+            const raw = await withTimeout(redis.get(key), 500, 'sharedReadCache');
+            if (raw !== null && raw !== undefined) return JSON.parse(raw);
+        } catch {
+            // Bỏ qua cache, đọc DB.
+        }
+    }
+
+    const value = await loader();
+
+    if (redis && value !== undefined) {
+        try {
+            await withTimeout(
+                redis.set(key, JSON.stringify(value), { EX: ttlSec }),
+                500,
+                'sharedReadCacheSet',
+            );
+        } catch {
+            // Cache best-effort.
+        }
+    }
+    return value;
+}
+
+async function loadRegistrationPeriods() {
+    return cachedSharedRead('catalog:periods', PERIOD_CACHE_TTL_SEC, async () => {
+        const result = await pools.shared.query(`
+            SELECT id, hoc_ky, nam_hoc, thoi_gian_bat_dau, thoi_gian_ket_thuc, trang_thai, ghi_chu
+            FROM dot_dang_ky
+            ORDER BY id DESC
+        `);
+        return result.rows;
+    });
+}
+
+// Ưu tiên đợt đang mở; nếu không có thì đợt mới nhất (id lớn nhất).
+function pickActivePeriod(periods) {
+    return periods.find(period => period.trang_thai === 'DANG_MO')
+        || periods[0]
+        || null;
+}
+
 // ==================== CHỐNG QUÁ TẢI ====================
 const REGISTER_RATE_LIMIT = Number(process.env.REGISTER_RATE_LIMIT || 5);
 const REGISTER_RATE_WINDOW_SEC = Number(process.env.REGISTER_RATE_WINDOW_SEC || 10);
 const WRITE_RATE_LIMIT = Number(process.env.WRITE_RATE_LIMIT || 10);
 const REGISTER_MAX_INFLIGHT = Number(process.env.REGISTER_MAX_INFLIGHT || 200);
 const CLASS_META_TTL_SEC = Math.max(5, Number(process.env.CLASS_META_TTL_SEC || 30));
+// Catalog Shared DB ít đổi (đợt đăng ký, danh mục môn). Cache ngắn ở Redis
+// để mỗi lần UI tải trang không phải query Shared DB.
+const PERIOD_CACHE_TTL_SEC = Math.max(5, Number(process.env.PERIOD_CACHE_TTL_SEC || 30));
+const COURSES_CACHE_TTL_SEC = Math.max(5, Number(process.env.COURSES_CACHE_TTL_SEC || 60));
+// Chế độ sync/dual: tránh ghi lại read-model my-classes ở mọi lần UI poll.
+const MY_CLASSES_SYNC_TTL_SEC = Math.max(1, Number(process.env.MY_CLASSES_SYNC_TTL_SEC || 10));
 
 const registerRateLimit = rateLimit({
     scope: 'register',
@@ -460,6 +513,84 @@ async function getPrerequisiteError(maSv, target, activeRegistrations, signal) {
     return result.error;
 }
 
+// confirm-all có thể có nhiều lớp PENDING. Trước đây gọi check tuần tự từng
+// môn (N query Shared DB). Nay gom thành một lần check-batch để Evaluate chỉ
+// đọc catalog/điểm một lần (và thường xuyên trúng cache).
+async function getPrerequisiteErrorBatch(maSv, registrations, activeRegistrations, signal) {
+    const targets = [];
+    const seen = new Set();
+
+    for (const registration of registrations) {
+        if (!registration || typeof registration.ma_mon !== 'string' || !registration.ma_mon) {
+            continue;
+        }
+        const hocKy = typeof registration.hoc_ky === 'string' ? registration.hoc_ky : '';
+        const namHoc = typeof registration.nam_hoc === 'string' ? registration.nam_hoc : '';
+        const key = `${registration.ma_mon}|${hocKy}|${namHoc}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        targets.push({ ma_mon: registration.ma_mon, hoc_ky: hocKy, nam_hoc: namHoc });
+    }
+
+    if (targets.length === 0) return null;
+
+    // Evaluate giới hạn 100 môn/lần; chia lô để không hồi quy với danh sách lớn.
+    const results = {};
+    for (let offset = 0; offset < targets.length; offset += 100) {
+        const chunk = targets.slice(offset, offset + 100);
+        const batch = await fetchEvaluate('/api/evaluate/prerequisites/check-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                ma_sv: maSv,
+                targets: chunk,
+                active_registrations: activeRegistrations,
+            }),
+            signal,
+            timeoutMs: PREREQUISITE_TIMEOUT_MS,
+        });
+        Object.assign(results, batch?.results || {});
+    }
+
+    // Giữ đúng thứ tự/lý do như khi kiểm tra từng lớp.
+    for (const registration of registrations) {
+        const info = results[registration?.ma_mon];
+        if (info && info.eligible === false && info.error) return info.error;
+    }
+    return null;
+}
+
+// Chế độ sync/dual: UI poll my-classes rất thường xuyên, không cần upsert
+// Shared DB mỗi lần. Các thao tác register/confirm/cancel vẫn sync ngay.
+async function syncMyClassesReadModel(maSv, registrations) {
+    if (!DIRECT_SHARED_SYNC) return;
+
+    const redis = getRedis();
+    const key = `sync:my-classes:${maSv}`;
+    if (redis) {
+        try {
+            const raw = await withTimeout(redis.get(key), 300, 'myClassesSyncGate');
+            if (raw) return;
+        } catch {
+            // Không có marker -> vẫn sync như cũ.
+        }
+    }
+
+    await syncSharedRegistrations(maSv, registrations);
+
+    if (redis) {
+        try {
+            await withTimeout(
+                redis.set(key, '1', { EX: MY_CLASSES_SYNC_TTL_SEC }),
+                300,
+                'myClassesSyncGateSet',
+            );
+        } catch {
+            // Bỏ qua.
+        }
+    }
+}
+
 app.get('/api/grades', requireAuth, requireLecturer, requestDeadline, async (req, res) => {
     try {
         res.json(await fetchEvaluate('/api/evaluate/students', { signal: req.signal }));
@@ -499,12 +630,7 @@ app.post('/api/grades', requireAuth, requireLecturer, requestDeadline, async (re
 // ==================== 1. ĐỢT ĐĂNG KÝ (Shared DB) ====================
 app.get('/api/registration/periods', requireAuth, async (req, res) => {
     try {
-        const result = await pools.shared.query(`
-            SELECT id, hoc_ky, nam_hoc, thoi_gian_bat_dau, thoi_gian_ket_thuc, trang_thai, ghi_chu
-            FROM dot_dang_ky
-            ORDER BY id DESC
-        `);
-        res.json(result.rows);
+        res.json(await loadRegistrationPeriods());
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -514,20 +640,27 @@ app.get('/api/registration/periods', requireAuth, async (req, res) => {
 app.get('/api/registration/courses', requireAuth, async (req, res) => {
     try {
         const { ma_khoa } = req.query;
-        let sql = `
-            SELECT d.ma_mon, d.ten_mon, d.so_tin_chi, d.ma_khoa, k.ten_khoa
-            FROM danh_muc_mon_hoc d
-            LEFT JOIN khoa k ON d.ma_khoa = k.ma_khoa
-            WHERE d.trang_thai = 'ACTIVE'
-        `;
-        const params = [];
-        if (ma_khoa) {
-            params.push(ma_khoa.toUpperCase());
-            sql += ` AND d.ma_khoa = $1`;
-        }
-        sql += ` ORDER BY d.ma_mon`;
-        const result = await pools.shared.query(sql, params);
-        res.json(result.rows);
+        const khoa = ma_khoa ? ma_khoa.toUpperCase() : null;
+        const cacheKey = `catalog:courses:${khoa || 'ALL'}`;
+
+        const rows = await cachedSharedRead(cacheKey, COURSES_CACHE_TTL_SEC, async () => {
+            let sql = `
+                SELECT d.ma_mon, d.ten_mon, d.so_tin_chi, d.ma_khoa, k.ten_khoa
+                FROM danh_muc_mon_hoc d
+                LEFT JOIN khoa k ON d.ma_khoa = k.ma_khoa
+                WHERE d.trang_thai = 'ACTIVE'
+            `;
+            const params = [];
+            if (khoa) {
+                params.push(khoa);
+                sql += ` AND d.ma_khoa = $1`;
+            }
+            sql += ` ORDER BY d.ma_mon`;
+            const result = await pools.shared.query(sql, params);
+            return result.rows;
+        });
+
+        res.json(rows);
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -580,13 +713,7 @@ app.get('/api/registration/prerequisites', requireAuth, requestDeadline, async (
     if (!maSv) return res.status(403).json({ error: 'Tài khoản không phải sinh viên.' });
 
     try {
-        const periodResult = await pools.shared.query(`
-            SELECT hoc_ky, nam_hoc, trang_thai
-            FROM dot_dang_ky
-            ORDER BY CASE WHEN trang_thai = 'DANG_MO' THEN 0 ELSE 1 END, id DESC
-            LIMIT 1
-        `);
-        const period = periodResult.rows[0] || null;
+        const period = pickActivePeriod(await loadRegistrationPeriods());
 
         const nodeNames = Object.keys(NODE_CONFIG);
         const [classResults, myResults] = await Promise.all([
@@ -705,7 +832,7 @@ app.get('/api/registration/my-classes', requireAuth, requestDeadline, async (req
 
         setDegradedHeader(res, failures);
         const all = results.flatMap(r => r.data);
-        await syncSharedRegistrations(maSv, all);
+        await syncMyClassesReadModel(maSv, all);
         res.json(all);
     } catch (err) {
         console.error('[Aggregator/my-classes shared DB sync]', err);
@@ -865,19 +992,17 @@ app.post('/api/registration/confirm-all', requireAuth, writeRateLimit, admission
         }
 
         const activeRegistrations = registrationsByNode.flatMap(item => item.registrations);
-        for (const registration of pendingByNode.flatMap(item => item.pending)) {
-            const prerequisiteResult = await getPrerequisiteError(
-                maSv,
-                registration,
-                activeRegistrations,
-                req.signal,
-            );
-            if (prerequisiteResult) {
-                return res.status(400).json({
-                    error: prerequisiteResult,
-                    code: 'PREREQUISITE_NOT_MET',
-                });
-            }
+        const prerequisiteResult = await getPrerequisiteErrorBatch(
+            maSv,
+            pendingByNode.flatMap(item => item.pending),
+            activeRegistrations,
+            req.signal,
+        );
+        if (prerequisiteResult) {
+            return res.status(400).json({
+                error: prerequisiteResult,
+                code: 'PREREQUISITE_NOT_MET',
+            });
         }
 
         if (req.timedOut) return;

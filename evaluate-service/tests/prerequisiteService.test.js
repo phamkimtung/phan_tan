@@ -15,8 +15,15 @@ const {
     saveGrade,
     validateGradeInput,
 } = require('../services/gradeService');
+const {
+    invalidateStudent,
+    reset: resetPrerequisiteCache,
+} = require('../services/prerequisiteCache');
 
 const target = { hoc_ky: 'HK1', nam_hoc: '2026-2027' };
+
+// Cache dùng chung trong process; xóa trước mỗi test để số query đếm được.
+test.beforeEach(() => resetPrerequisiteCache());
 
 test('requires a passing prerequisite score at or above its threshold', () => {
     const requirement = {
@@ -90,42 +97,51 @@ test('checks prerequisites through the shared database', async () => {
 test('checks many subjects in one batch and reflects concurrent registration', async () => {
     let queryCalls = 0;
     const sharedPool = {
-        query: async () => {
+        query: async sql => {
             queryCalls += 1;
-            return {
-                rows: [
-                    {
-                        ma_mon: 'CNTT201',
-                        ma_mon_tien_quyet: 'CNTT101',
-                        ten_mon: 'Lập trình căn bản',
-                        loai: 'TIEN_QUYET',
-                        diem_toi_thieu: '5.0',
+
+            // Lần nạp catalog: quy tắc tiên quyết.
+            if (sql.includes('FROM dieu_kien_tien_quyet')) {
+                return {
+                    rows: [
+                        {
+                            ma_mon: 'CNTT201',
+                            ma_mon_tien_quyet: 'CNTT100',
+                            ten_mon: 'Lập trình căn bản',
+                            loai: 'TIEN_QUYET',
+                            diem_toi_thieu: '5.0',
+                        },
+                        {
+                            ma_mon: 'CNTT201',
+                            ma_mon_tien_quyet: 'KT101',
+                            ten_mon: 'Nguyên lý kế toán',
+                            loai: 'SONG_HANH',
+                            diem_toi_thieu: '4.0',
+                        },
+                        {
+                            ma_mon: 'KT101',
+                            ma_mon_tien_quyet: 'CNTT101',
+                            ten_mon: 'Lập trình căn bản',
+                            loai: 'SONG_HANH',
+                            diem_toi_thieu: '4.0',
+                        },
+                    ],
+                };
+            }
+
+            // Lần nạp điểm của sinh viên.
+            if (sql.includes('FROM ket_qua_hoc_tap')) {
+                return {
+                    rows: [{
+                        ma_mon: 'CNTT100',
                         diem_so: '6.0',
                         diem_cao_nhat: '6.0',
                         trang_thai: 'DAT',
-                    },
-                    {
-                        ma_mon: 'CNTT201',
-                        ma_mon_tien_quyet: 'KT101',
-                        ten_mon: 'Nguyên lý kế toán',
-                        loai: 'SONG_HANH',
-                        diem_toi_thieu: '4.0',
-                        diem_so: null,
-                        diem_cao_nhat: null,
-                        trang_thai: null,
-                    },
-                    {
-                        ma_mon: 'KT101',
-                        ma_mon_tien_quyet: 'CNTT101',
-                        ten_mon: 'Lập trình căn bản',
-                        loai: 'SONG_HANH',
-                        diem_toi_thieu: '4.0',
-                        diem_so: null,
-                        diem_cao_nhat: null,
-                        trang_thai: null,
-                    },
-                ],
-            };
+                    }],
+                };
+            }
+
+            return { rows: [] };
         },
     };
 
@@ -143,7 +159,8 @@ test('checks many subjects in one batch and reflects concurrent registration', a
         active_registrations: [],
     });
 
-    assert.equal(queryCalls, 1, 'chỉ một query cho toàn bộ môn');
+    // Lần đầu: 1 query catalog + 1 query điểm. Không phải 1 query / môn.
+    assert.equal(queryCalls, 2, 'chỉ nạp catalog và điểm một lần');
     assert.equal(withoutConcurrent.results.CNTT201.eligible, false);
     assert.match(withoutConcurrent.results.CNTT201.error, /Nguyên lý kế toán/);
     assert.equal(withoutConcurrent.results.KT101.eligible, false);
@@ -171,6 +188,150 @@ test('checks many subjects in one batch and reflects concurrent registration', a
         withConcurrent.results.CNTT201.requirements.find(row => row.ma_mon === 'KT101').dat,
         true,
     );
+    assert.equal(queryCalls, 2, 'lần kiểm tra sau dùng cache, không query lại DB');
+});
+
+test('reuses the student cache and reloads after a grade change', async () => {
+    let catalogCalls = 0;
+    let gradeCalls = 0;
+    let passed = false;
+
+    const sharedPool = {
+        query: async sql => {
+            if (sql.includes('FROM dieu_kien_tien_quyet')) {
+                catalogCalls += 1;
+                return {
+                    rows: [{
+                        ma_mon: 'CNTT201',
+                        ma_mon_tien_quyet: 'CNTT101',
+                        loai: 'TIEN_QUYET',
+                        diem_toi_thieu: '5.0',
+                        ten_mon: 'Lập trình căn bản',
+                    }],
+                };
+            }
+            if (sql.includes('FROM ket_qua_hoc_tap')) {
+                gradeCalls += 1;
+                return passed
+                    ? {
+                        rows: [{
+                            ma_mon: 'CNTT101',
+                            diem_so: '7.0',
+                            diem_cao_nhat: '7.0',
+                            trang_thai: 'DAT',
+                        }],
+                    }
+                    : { rows: [] };
+            }
+            return { rows: [] };
+        },
+    };
+
+    const input = {
+        ma_sv: 'SV001',
+        ma_mon: 'CNTT201',
+        ...target,
+        active_registrations: [],
+    };
+
+    assert.equal((await checkPrerequisites(sharedPool, input)).eligible, false);
+    assert.equal((await checkPrerequisites(sharedPool, input)).eligible, false);
+    assert.deepEqual(
+        { catalogCalls, gradeCalls },
+        { catalogCalls: 1, gradeCalls: 1 },
+        'lần check thứ hai trúng cache',
+    );
+
+    // Điểm mới được lưu -> cache của SV bị xóa -> lần sau đọc lại.
+    passed = true;
+    await invalidateStudent('SV001');
+
+    assert.equal((await checkPrerequisites(sharedPool, input)).eligible, true);
+    assert.deepEqual(
+        { catalogCalls, gradeCalls },
+        { catalogCalls: 1, gradeCalls: 2 },
+        'chỉ nạp lại điểm, catalog vẫn dùng cache',
+    );
+});
+
+test('saving a grade invalidates the cached prerequisite result', async () => {
+    let passed = false;
+    let gradeCalls = 0;
+
+    const sharedPool = {
+        query: async sql => {
+            if (sql.includes('STRING_AGG')) {
+                return {
+                    rows: [{
+                        ma_mon_tien_quyet: 'CNTT101',
+                        cac_mon_yeu_cau: 'Cơ sở dữ liệu',
+                        diem_toi_thieu: '4.0',
+                    }],
+                };
+            }
+            if (sql.includes('FROM dieu_kien_tien_quyet')) {
+                return {
+                    rows: [{
+                        ma_mon: 'CNTT201',
+                        ma_mon_tien_quyet: 'CNTT101',
+                        loai: 'TIEN_QUYET',
+                        diem_toi_thieu: '5.0',
+                        ten_mon: 'Lập trình căn bản',
+                    }],
+                };
+            }
+            if (sql.includes('FROM ket_qua_hoc_tap')) {
+                gradeCalls += 1;
+                return passed
+                    ? {
+                        rows: [{
+                            ma_mon: 'CNTT101',
+                            diem_so: '8.5',
+                            diem_cao_nhat: '8.5',
+                            trang_thai: 'DAT',
+                        }],
+                    }
+                    : { rows: [] };
+            }
+            if (sql.includes('INSERT INTO ket_qua_hoc_tap')) {
+                passed = true;
+                return { rowCount: 1 };
+            }
+            return { rows: [] };
+        },
+    };
+
+    const enrollmentRow = {
+        ma_sv: 'SV001',
+        ma_lop: 'LHP1',
+        ma_mon: 'CNTT101',
+        ma_khoa: 'CNTT',
+        hoc_ky: 'HK1',
+        nam_hoc: '2026-2027',
+    };
+    const pools = {
+        cntt: { query: async () => ({ rows: [enrollmentRow] }) },
+        kt: { query: async () => ({ rows: [] }) },
+        ck: { query: async () => ({ rows: [] }) },
+        shared: sharedPool,
+    };
+
+    const input = {
+        ma_sv: 'SV001',
+        ma_mon: 'CNTT201',
+        ...target,
+        active_registrations: [],
+    };
+
+    // Nạp cache điểm (chưa đạt).
+    assert.equal((await checkPrerequisites(sharedPool, input)).eligible, false);
+    assert.equal(gradeCalls, 1);
+
+    await saveGrade(pools, { ma_sv: 'SV001', ma_lop: 'LHP1', diem_so: '8.5' });
+
+    // saveGrade phải xóa cache -> check lại thấy điểm mới.
+    assert.equal((await checkPrerequisites(sharedPool, input)).eligible, true);
+    assert.equal(gradeCalls, 2);
 });
 
 test('rejects invalid batch requests and returns empty results for no targets', async () => {
