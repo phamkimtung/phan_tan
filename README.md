@@ -291,6 +291,60 @@ npm run dev:evaluate
 npm run dev:sync
 ```
 
+### 6.1. Chạy bằng Docker
+
+Có 2 stack Docker độc lập:
+
+| Stack | File | Hạ tầng | Dùng khi |
+|---|---|---|---|
+| **Chính** | `docker-compose.yml` | Neon / Upstash / Aiven (đọc `.env`) | Chạy bản thật, test qua Internet |
+| **Test** | `docker-compose.test.yml` | Postgres + Redis + Kafka local | Test tích hợp, test sập node, không cần cloud |
+
+**Stack chính (dùng `.env` cloud):**
+
+```powershell
+docker compose up -d --build      # lần đầu hoặc sau khi sửa code
+docker compose ps                 # 6 container phải "healthy"
+docker compose logs -f auth       # xem log Gateway
+docker compose down               # dừng, giữ nguyên .env
+```
+
+Mở <http://localhost:3000>. Chỉ Gateway publish cổng ra host; Evaluate, 3 Node
+và Sync chỉ nằm trong network `lucky-wizard`.
+
+> Stack chính cần `certs/ca.pem` (CA của Aiven) khi `KAFKA_SSL=true`. File này
+> **không commit** vì `.gitignore` chặn `*.pem`; đặt file vào `certs/` trước khi
+> build, hoặc truyền PEM trực tiếp qua biến `KAFKA_CA_CERT`. Thư mục `certs/`
+> có `.gitkeep` để clone mới vẫn build được image.
+
+**Stack test tự chứa (không cần cloud):**
+
+```powershell
+docker compose -f docker-compose.test.yml up --build -d
+docker compose -f docker-compose.test.yml ps
+```
+
+Stack test publish Gateway ở **13000** (không đụng stack chính ở 3000), kèm
+Postgres `15432`, Redis `16379`, Kafka `9094`. Lần đầu build ~2-3 phút; container
+`lw-test-kafka-init` tạo sẵn topic + DLQ rồi mới start các service, nên không
+còn lỗi race `This server does not host this topic-partition`.
+
+Chạy test tự động:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-integration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-node-crash.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-distributed.ps1
+```
+
+Đã kiểm chứng trên stack sạch: **13/13** test tích hợp, **18/18** test sập node và
+**42/42** test chứng minh tính phân tán PASS. Chi tiết kịch bản, port và
+troubleshooting: [DOCKER_TEST.md](DOCKER_TEST.md).
+
+> Mỗi cụm Kafka chỉ nên có **một** `sync-service` (cùng consumer group). Stack
+> chính dùng Kafka cloud, stack test dùng Kafka local nên chạy song song vẫn an
+> toàn; không scale `sync` thành nhiều replica trên cùng cụm.
+
 ---
 
 ## 7. Tài khoản demo
@@ -344,8 +398,24 @@ Chỉ dùng cho môi trường phát triển.
 | `npm run test:evaluate` | 14 test: tiên quyết, batch, cache/invalidate, chấm điểm |
 | `npm run test:reg` | 7 test: retry deadlock, khóa Redis |
 | `npm run test:runtime` | 12 test: process guard, error handler, deadline, probe |
-| `npm run test:sync` | 10 test: chuẩn hóa event + DLQ |
+| `npm run test:sync` | 14 test: chuẩn hóa event + DLQ + pool config |
 | `npm run test:scripts` | 6 test: drift + SQL backfill |
+| `npm run docker:up` / `docker:down` | Bật/tắt stack chính |
+| `npm run docker:logs` | Theo dõi log stack chính |
+| `npm run tunnel` | Mở Cloudflare Quick Tunnel tới Gateway 3000 |
+| `npm run tunnel:serveo` | Tunnel dự phòng qua Serveo khi Cloudflare bị 429 |
+| `npm run demo:reset` | Hủy đăng ký demo trên lớp thật `TEST01_L01` qua API, trả lại 1 slot |
+| `npm run demo:reset:synthetic` | Tạo/reset lớp synthetic `LHP_DEMO_01` (dự phòng) |
+| `npm run loadtest:seed` | Seed tài khoản load test `lt0001..ltNNNN` + `loadtest/accounts.json` |
+| `npm run loadtest:reset` | Hủy đăng ký load test, xóa cache/rate-limit, trả lớp race về 1 slot |
+| `npm run loadtest:cleanup` | Reset + xóa toàn bộ tài khoản/sinh viên load test |
+| `npm run loadtest:ui` | Mở Locust UI (mặc định browse) tại `http://localhost:8089` |
+| `npm run loadtest:race` | Race headless 50 VU tranh `TEST01_L01` |
+| `npm run test:docker:up` | Build + bật stack test tự chứa |
+| `npm run test:docker:integration` | 13 test tích hợp trên stack test |
+| `npm run test:docker:crash` | 18 test sập node trên stack test |
+| `npm run test:docker:distributed` | 42 test chứng minh tính phân tán (phân mảnh, Kafka async, eventual consistency, fail-closed) |
+| `npm run test:docker:down` | Tắt stack test + xóa volume |
 
 ---
 
@@ -480,7 +550,7 @@ npm run test:runtime      # 12/12
 npm run test:auth         # 13/13
 npm run test:evaluate     # 14/14
 npm run test:reg          # 7/7
-npm run test:sync         # 10/10
+npm run test:sync         # 14/14
 npm run test:scripts      # 6/6
 
 npm run verify:failover   # timeout, breaker, bulkhead
@@ -502,6 +572,16 @@ curl http://localhost:3000/api/health
 curl http://localhost:3001/health
 curl http://localhost:3004/health
 curl http://localhost:3005/health
+```
+
+Kiểm chứng bằng Docker (không cần cloud):
+
+```powershell
+npm run test:docker:up
+npm run test:docker:integration   # 13/13
+npm run test:docker:crash         # 18/18
+npm run test:docker:distributed   # 42/42 - chứng minh tính phân tán
+npm run test:docker:down
 ```
 
 ---

@@ -7,6 +7,10 @@ x-app: &app
   image: lucky-wizard-stack:local
   env_file:
     - .env
+  # Neon ở region xa có thể trả cả IPv6/IPv4; tắt autoSelectFamily để Node
+  # không chờ IPv6 (ENETUNREACH) rồi timeout trước khi thử IPv4.
+  # (YAML merge `<<` chỉ merge nông, nên mỗi service phải merge anchor này
+  #  vào map environment của chính nó.)
   restart: unless-stopped
   init: true
   networks:
@@ -17,6 +21,9 @@ x-app: &app
       max-size: "10m"
       max-file: "3"
 
+x-common-env: &common-env
+  NODE_OPTIONS: "--no-network-family-autoselection"
+
 services:
   # ---------------- Gateway + frontend (cổng công khai duy nhất) ----------
   auth:
@@ -24,6 +31,7 @@ services:
     container_name: lw-auth
     command: ["node", "auth-service/server.js"]
     environment:
+      <<: *common-env
       AUTH_SERVICE_PORT: "3000"
       EVALUATE_SERVICE_URL: "http://evaluate:3004"
       NODE_CNTT_URL_INTERNAL: "http://node-cntt:3001"
@@ -53,6 +61,7 @@ services:
     container_name: lw-evaluate
     command: ["node", "evaluate-service/server.js"]
     environment:
+      <<: *common-env
       EVALUATE_SERVICE_PORT: "3004"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3004/health"]
@@ -67,6 +76,7 @@ services:
     container_name: lw-node-cntt
     command: ["node", "registration-service/server.js"]
     environment:
+      <<: *common-env
       NODE_NAME: CNTT
       PORT: "3001"
     healthcheck:
@@ -81,6 +91,7 @@ services:
     container_name: lw-node-kt
     command: ["node", "registration-service/server.js"]
     environment:
+      <<: *common-env
       NODE_NAME: KT
       PORT: "3002"
     healthcheck:
@@ -95,6 +106,7 @@ services:
     container_name: lw-node-ck
     command: ["node", "registration-service/server.js"]
     environment:
+      <<: *common-env
       NODE_NAME: CK
       PORT: "3003"
     healthcheck:
@@ -111,6 +123,7 @@ services:
     container_name: lw-sync
     command: ["node", "sync-service/server.js"]
     environment:
+      <<: *common-env
       SYNC_SERVICE_PORT: "3005"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3005/health"]

@@ -12,6 +12,7 @@
     "start:reg": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:cntt\" \"npm run start:kt\" \"npm run start:ck\"",
     "start": "concurrently --restart-tries -1 --restart-after 1000 \"npm run start:auth\" \"npm run start:evaluate\" \"npm run start:sync\" \"npm run start:reg\"",
     "tunnel": "cloudflared tunnel --url http://localhost:3000 --no-autoupdate",
+    "tunnel:serveo": "ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:localhost:3000 serveo.net",
     "dev:auth": "node --watch auth-service/server.js",
     "dev:evaluate": "node --watch evaluate-service/server.js",
     "dev:sync": "node --watch sync-service/server.js",
@@ -50,8 +51,16 @@
     "docker:logs": "docker compose logs -f",
     "test:docker:up": "docker compose -f docker-compose.test.yml up --build -d",
     "test:docker:down": "docker compose -f docker-compose.test.yml down -v",
-    "test:docker:integration": "powershell -ExecutionPolicy Bypass -File scripts/test-integration.ps1",
-    "test:docker:crash": "powershell -File scripts/test-node-crash.ps1"
+    "test:docker:integration": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-integration.ps1",
+    "test:docker:crash": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-node-crash.ps1",
+    "test:docker:distributed": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-distributed.ps1",
+    "demo:reset": "node scripts/reset-real-class-demo.js",
+    "demo:reset:synthetic": "node scripts/setup-demo-slot.js",
+    "loadtest:seed": "node --no-warnings loadtest/seed-users.js",
+    "loadtest:reset": "node --no-warnings loadtest/reset-users.js",
+    "loadtest:cleanup": "node --no-warnings loadtest/reset-users.js --purge",
+    "loadtest:ui": "python -m locust -f loadtest/locustfile.py --host http://localhost:3000",
+    "loadtest:race": "cross-env LOADTEST_MODE=race LOADTEST_RACE_WARMUP=15 python -m locust -f loadtest/locustfile.py --host http://localhost:3000 --headless -u 50 -r 10 -t 60s"
   },
   "keywords": [
     "microservices",
