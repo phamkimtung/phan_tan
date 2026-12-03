@@ -1,0 +1,130 @@
+# =============================================================================
+# Deploy Production — CONTINUOUS DELIVERY
+#
+# Khác với staging (tự deploy mỗi lần push main = Continuous Deployment),
+# production chỉ được deploy khi có NGƯỜI bấm "Run workflow":
+#   Actions ▸ Deploy Production ▸ Run workflow ▸ nhập tag image (vd sha-1a2b3c4)
+#
+# Image KHÔNG build lại: dùng đúng image đã qua build/test/scan và chạy thử
+# trên staging ("build once, deploy many"). Muốn ROLLBACK chỉ cần chạy lại
+# workflow này với tag cũ.
+#
+# Vì repo private trên gói GitHub Free/Pro/Team không có "Required reviewers",
+# bước duyệt được thay bằng: (1) chỉ người có quyền write mới thấy nút Run
+# workflow, (2) phải gõ chữ DEPLOY để xác nhận, (3) tùy chọn giới hạn danh
+# sách người được deploy bằng Variable PROD_DEPLOYERS (vd: "phamkimtung,theanh").
+# =============================================================================
+name: Deploy Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Tag image đã chạy ổn trên staging (vd: sha-1a2b3c4)"
+        required: true
+        type: string
+      confirm:
+        description: "Gõ DEPLOY để xác nhận đưa lên production"
+        required: true
+        type: string
+
+# Không cho 2 lần deploy production chạy chồng nhau
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: lucky-wizard
+
+jobs:
+  approve:
+    name: "Kiểm tra & phê duyệt"
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+    steps:
+      - name: Xác nhận thủ công
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          TAG: ${{ inputs.image_tag }}
+        run: |
+          if [ "$CONFIRM" != "DEPLOY" ]; then
+            echo "::error::Chưa xác nhận. Hãy gõ đúng chữ DEPLOY."; exit 1
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "::error::Tag không hợp lệ: $TAG"; exit 1
+          fi
+
+      - name: Kiểm tra người được phép deploy
+        env:
+          ALLOWED: ${{ vars.PROD_DEPLOYERS }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [ -z "$ALLOWED" ]; then
+            echo "PROD_DEPLOYERS chưa đặt -> mọi người có quyền write đều được deploy."
+            exit 0
+          fi
+          if printf '%s' ",$ALLOWED," | tr -d ' ' | grep -qi ",$ACTOR,"; then
+            echo "$ACTOR được phép deploy production."
+          else
+            echo "::error::$ACTOR không nằm trong PROD_DEPLOYERS ($ALLOWED)"; exit 1
+          fi
+
+      - name: Tính tên image
+        id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=${REGISTRY}/${owner}/${IMAGE_NAME}:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+
+      - name: Login ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image phải tồn tại trên registry
+        run: |
+          docker manifest inspect "${{ steps.vars.outputs.image }}" > /dev/null \
+            || { echo "::error::Không tìm thấy ${{ steps.vars.outputs.image }}"; exit 1; }
+          echo "Đã tìm thấy ${{ steps.vars.outputs.image }}"
+
+  deploy-production:
+    name: "Deploy production"
+    needs: approve
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_ENV: production
+      APP_PORT: ${{ vars.PRODUCTION_PORT || '80' }}
+      VM_HOST: ${{ vars.PRODUCTION_VM_HOST || vars.VM_HOST }}
+      IMAGE: ${{ needs.approve.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to VM
+        env:
+          VM_USER: ${{ vars.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_SSH_PORT: ${{ vars.VM_SSH_PORT || '22' }}
+          APP_ENV_FILE: ${{ secrets.PRODUCTION_ENV_FILE || secrets.APP_ENV_FILE }}
+          KAFKA_CA_PEM: ${{ secrets.KAFKA_CA_PEM }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash deploy/remote-deploy.sh
+
+      - name: Smoke test từ Internet
+        run: bash deploy/smoke-test.sh "http://${VM_HOST}:${APP_PORT}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### 🚀 Đã deploy PRODUCTION"
+            echo "- Image: \`$IMAGE\`"
+            echo "- Người deploy: @${{ github.actor }}"
+            echo "- URL: http://${VM_HOST}:${APP_PORT}"
+          } >> "$GITHUB_STEP_SUMMARY"

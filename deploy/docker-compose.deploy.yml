@@ -1,0 +1,130 @@
+# deploy/docker-compose.deploy.yml
+# Compose dùng trên VM (staging & production). Khác docker-compose.yml ở chỗ:
+#   - KHÔNG build: kéo image đã build sẵn từ ghcr.io (biến IMAGE do pipeline truyền vào)
+#   - KHÔNG đặt container_name / tên network cố định => staging và production
+#     chạy song song trên cùng 1 VM, tách nhau bằng project name (-p lw-staging / -p lw-production)
+#   - Cổng public lấy từ APP_PORT (staging 8080, production 80)
+#   - CA Kafka (Aiven) mount từ ./certs của VM, không nằm trong image
+#
+# Chạy tay (trên VM):
+#   IMAGE=ghcr.io/phamkimtung/lucky-wizard:sha-xxxxxxx APP_PORT=8080 \
+#     docker compose -p lw-staging -f docker-compose.deploy.yml up -d
+
+x-app: &app
+  image: ${IMAGE:?Cần đặt biến IMAGE}
+  env_file:
+    - .env
+  restart: unless-stopped
+  init: true
+  volumes:
+    - ./certs:/app/certs:ro
+  networks:
+    - backend
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-common-env: &common-env
+  NODE_ENV: production
+  NODE_OPTIONS: "--no-network-family-autoselection"
+  APP_ENV: ${DEPLOY_ENV:-unknown}
+
+services:
+  # ---------------- Gateway + frontend (cổng công khai duy nhất) ----------
+  auth:
+    <<: *app
+    command: ["node", "auth-service/server.js"]
+    environment:
+      <<: *common-env
+      AUTH_SERVICE_PORT: "3000"
+      EVALUATE_SERVICE_URL: "http://evaluate:3004"
+      NODE_CNTT_URL_INTERNAL: "http://node-cntt:3001"
+      NODE_KT_URL_INTERNAL: "http://node-kt:3002"
+      NODE_CK_URL_INTERNAL: "http://node-ck:3003"
+    ports:
+      - "${APP_PORT:-80}:3000"
+    depends_on:
+      - evaluate
+      - node-cntt
+      - node-kt
+      - node-ck
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  evaluate:
+    <<: *app
+    command: ["node", "evaluate-service/server.js"]
+    environment:
+      <<: *common-env
+      EVALUATE_SERVICE_PORT: "3004"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3004/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  node-cntt:
+    <<: *app
+    command: ["node", "registration-service/server.js"]
+    environment:
+      <<: *common-env
+      NODE_NAME: CNTT
+      PORT: "3001"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  node-kt:
+    <<: *app
+    command: ["node", "registration-service/server.js"]
+    environment:
+      <<: *common-env
+      NODE_NAME: KT
+      PORT: "3002"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  node-ck:
+    <<: *app
+    command: ["node", "registration-service/server.js"]
+    environment:
+      <<: *common-env
+      NODE_NAME: CK
+      PORT: "3003"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  # Kafka consumer -> Shared DB
+  sync:
+    <<: *app
+    command: ["node", "sync-service/server.js"]
+    environment:
+      <<: *common-env
+      SYNC_SERVICE_PORT: "3005"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3005/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+networks:
+  backend: {}

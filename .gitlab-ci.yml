@@ -1,0 +1,168 @@
+# =============================================================================
+# .gitlab-ci.yml — PIPELINE TƯƠNG ĐƯƠNG bản GitHub Actions (.github/workflows/ci-cd.yml)
+# Dùng để SO SÁNH cú pháp/khái niệm. Nếu mirror repo sang GitLab thì chạy được ngay.
+#
+# Khác biệt chính so với GitHub Actions:
+#   - Khai báo `stages:` tường minh; job cùng stage chạy song song.
+#   - Registry tích hợp sẵn: $CI_REGISTRY_IMAGE, đăng nhập bằng $CI_JOB_TOKEN.
+#   - Build image bằng Docker-in-Docker (service docker:dind).
+#   - Bước duyệt tay production: `when: manual` + Protected Environment (có ở gói Free).
+#
+# CI/CD Variables cần tạo (Settings ▸ CI/CD ▸ Variables):
+#   VM_HOST, VM_USER, VM_SSH_KEY (type File hoặc Variable, Masked), APP_ENV_FILE, KAFKA_CA_PEM
+# =============================================================================
+
+stages:
+  - build
+  - test
+  - scan
+  - push
+  - deploy-staging
+  - deploy-production
+
+variables:
+  NODE_IMAGE: node:20-alpine
+  DOCKER_IMAGE: docker:27
+  TRIVY_IMAGE: aquasec/trivy:0.69.3
+  IMAGE_TAG: sha-$CI_COMMIT_SHORT_SHA
+  IMAGE: $CI_REGISTRY_IMAGE:sha-$CI_COMMIT_SHORT_SHA
+  SERVICES: auth-service evaluate-service registration-service sync-service
+  DOCKER_TLS_CERTDIR: "/certs"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Cache node_modules theo lockfile
+.node:
+  image: $NODE_IMAGE
+  cache:
+    key:
+      files: [package-lock.json]
+    paths: [.npm/]
+  before_script:
+    - npm ci --cache .npm --prefer-offline --no-audit --no-fund
+    - for s in $SERVICES; do npm ci --prefix "$s" --cache .npm --prefer-offline --no-audit --no-fund; done
+
+.docker:
+  image: $DOCKER_IMAGE
+  services:
+    - name: docker:27-dind
+      alias: docker
+
+# ---------------------------------------------------------------- 1. BUILD
+build:app:
+  extends: .node
+  stage: build
+  script:
+    - find . -name '*.js' -not -path '*/node_modules/*' -exec node --check {} \;
+
+build:image:
+  extends: .docker
+  stage: build
+  script:
+    - docker build -f docker/Dockerfile -t "$IMAGE" .
+    - docker save "$IMAGE" -o image.tar
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+# ---------------------------------------------------------------- 2. TEST
+test:unit:
+  extends: .node
+  stage: test
+  needs: [build:app]
+  script:
+    - node --test --test-reporter=spec --test-reporter-destination=stdout
+        --test-reporter=junit --test-reporter-destination=junit.xml
+        auth-service/tests evaluate-service/tests registration-service/tests
+        sync-service/tests shared/tests scripts/tests
+  artifacts:
+    when: always
+    reports:
+      junit: junit.xml
+
+test:container:
+  extends: .docker
+  stage: test
+  needs: [build:image]
+  script:
+    - docker load -i image.tar
+    - test "$(docker run --rm "$IMAGE" id -u)" != "0"
+    - for f in auth-service evaluate-service registration-service sync-service; do docker run --rm "$IMAGE" node --check "$f/server.js"; done
+
+# ---------------------------------------------------------------- 3. SCAN
+scan:dependencies:
+  image: $NODE_IMAGE
+  stage: scan
+  needs: []
+  script:
+    - for d in . $SERVICES; do (cd "$d" && npm audit --omit=dev --audit-level=high); done
+
+scan:image:
+  stage: scan
+  needs: [build:image]
+  image:
+    name: $TRIVY_IMAGE
+    entrypoint: [""]
+  script:
+    - trivy image --input image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 0
+    - trivy image --input image.tar --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1
+    - trivy fs . --scanners secret --exit-code 1
+
+# ---------------------------------------------------------------- 4. PUSH
+push:image:
+  extends: .docker
+  stage: push
+  needs: [build:image, test:unit, test:container, scan:dependencies, scan:image]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - echo "$CI_JOB_TOKEN" | docker login -u gitlab-ci-token --password-stdin "$CI_REGISTRY"
+    - docker load -i image.tar
+    - docker push "$IMAGE"
+    - docker tag "$IMAGE" "$CI_REGISTRY_IMAGE:latest"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+
+# ---------------------------------------------------------------- 5. DEPLOY
+.deploy:
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache bash openssh-client curl
+  script:
+    - bash deploy/remote-deploy.sh
+    - bash deploy/smoke-test.sh "http://$VM_HOST:$APP_PORT"
+  variables:
+    # remote-deploy.sh dùng các biến này để VM đăng nhập GitLab Container Registry
+    REGISTRY_HOST: $CI_REGISTRY
+    REGISTRY_USER: gitlab-ci-token
+    REGISTRY_TOKEN: $CI_JOB_TOKEN
+
+# Continuous Deployment: tự động sau khi push main
+deploy:staging:
+  extends: .deploy
+  stage: deploy-staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    DEPLOY_ENV: staging
+    APP_PORT: "8080"
+  environment:
+    name: staging
+    url: http://$VM_HOST:8080
+
+# Continuous Delivery: sẵn sàng deploy, nhưng phải có người bấm nút ▶
+deploy:production:
+  extends: .deploy
+  stage: deploy-production
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  allow_failure: false
+  variables:
+    DEPLOY_ENV: production
+    APP_PORT: "80"
+  environment:
+    name: production
+    url: http://$VM_HOST

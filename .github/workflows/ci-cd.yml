@@ -1,0 +1,340 @@
+# =============================================================================
+# CI/CD pipeline — Hệ thống Đăng ký Học phần Phân tán (lucky-wizard)
+#
+#   push / PR ──► 1. Build ──┬─► 2. Test ──────┐
+#                            └─► 3. Scan ──────┴─► 4. Push image ─► 5. Deploy staging
+#                                                   (chỉ khi push main)  (Continuous Deployment)
+#
+#   Production KHÔNG tự động: chạy workflow "Deploy Production" bằng tay
+#   (nút Run workflow) với tag image đã qua staging  => Continuous Delivery.
+#
+# Secrets cần tạo (Settings ▸ Secrets and variables ▸ Actions ▸ tab Secrets):
+#   VM_SSH_KEY     private key SSH (nội dung file id_ed25519, gồm cả dòng BEGIN/END)
+#   APP_ENV_FILE   toàn bộ nội dung file .env (Neon, Upstash, Aiven, SESSION_SECRET...)
+#   KAFKA_CA_PEM   nội dung file certs/ca.pem của Aiven
+# Variables (tab Variables — không bí mật, hiện rõ trong log):
+#   VM_HOST        IP public / DNS của VM            (bắt buộc)
+#   VM_USER        user SSH trên VM, vd: azureuser   (bắt buộc)
+#   VM_SSH_PORT    mặc định 22
+#   STAGING_PORT   mặc định 8080
+# =============================================================================
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - ".gitlab-ci.yml"
+      - "Jenkinsfile"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# PR mới huỷ lần chạy cũ của cùng PR; trên main thì KHÔNG huỷ để tránh deploy dở dang.
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: lucky-wizard
+  NODE_VERSION: "20"
+  # Ghim phiên bản Trivy đã được xác minh an toàn (tránh các tag bị chèn mã độc 0.69.4–0.69.6)
+  TRIVY_IMAGE: aquasec/trivy:0.69.3
+  SERVICES: auth-service evaluate-service registration-service sync-service
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # STAGE 1 — BUILD: cài dependency, kiểm tra cú pháp, build Docker image
+  # ---------------------------------------------------------------------------
+  build:
+    name: "1. Build"
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+      sha_tag: ${{ steps.vars.outputs.sha_tag }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+
+      - name: Install dependencies (root + 4 services)
+        run: |
+          npm ci --no-audit --no-fund
+          for s in $SERVICES; do
+            echo "::group::npm ci $s"
+            npm ci --prefix "$s" --no-audit --no-fund
+            echo "::endgroup::"
+          done
+
+      - name: Syntax check (node --check)
+        run: |
+          find . -name '*.js' -not -path '*/node_modules/*' -print0 \
+            | xargs -0 -n1 node --check
+          echo "Tất cả file JS hợp lệ cú pháp."
+
+      - name: Compute image name & tag
+        id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"          # ghcr yêu cầu chữ thường
+          image="${REGISTRY}/${owner}/${IMAGE_NAME}"
+          sha_tag="sha-${GITHUB_SHA::7}"
+          echo "image=$image"     >> "$GITHUB_OUTPUT"
+          echo "sha_tag=$sha_tag" >> "$GITHUB_OUTPUT"
+          echo "Image: $image:$sha_tag"
+
+      - name: Docker metadata (tags + OCI labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.vars.outputs.image }}
+          tags: |
+            type=raw,value=${{ steps.vars.outputs.sha_tag }}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=pr
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (chưa push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # STAGE 2 — TEST: unit test (node:test) + kiểm tra container
+  # ---------------------------------------------------------------------------
+  test:
+    name: "2. Test"
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+
+      - name: Install dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          for s in $SERVICES; do npm ci --prefix "$s" --no-audit --no-fund; done
+
+      - name: Run unit tests
+        run: |
+          mkdir -p test-results
+          node --test \
+            --test-reporter=spec  --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination=test-results/junit.xml \
+            auth-service/tests evaluate-service/tests registration-service/tests \
+            sync-service/tests shared/tests scripts/tests
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results/
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: ${{ runner.temp }}
+
+      - name: Container smoke test
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}:${{ needs.build.outputs.sha_tag }}
+        run: |
+          docker load -i "${{ runner.temp }}/image.tar"
+          # 1) Container không chạy bằng root
+          uid=$(docker run --rm "$IMAGE" id -u)
+          echo "UID trong container: $uid"
+          test "$uid" != "0"
+          # 2) Cả 4 entrypoint đều có mặt và hợp lệ trong image
+          for f in auth-service/server.js evaluate-service/server.js \
+                   registration-service/server.js sync-service/server.js; do
+            docker run --rm "$IMAGE" node --check "$f"
+          done
+          # 3) Dependency runtime đã được cài vào image
+          docker run --rm -w /app/auth-service "$IMAGE" node -e "require('express'); require('pg'); console.log('deps OK')"
+          # 4) Không còn file .env nào lọt vào image
+          if docker run --rm "$IMAGE" sh -c 'find /app -name ".env" | grep .'; then
+            echo "::error::Phát hiện file .env trong image!"; exit 1
+          fi
+          echo "Container smoke test OK"
+
+  # ---------------------------------------------------------------------------
+  # STAGE 3 — SCAN: npm audit (dependency) + Trivy (image & secret)
+  # ---------------------------------------------------------------------------
+  scan:
+    name: "3. Security Scan"
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: npm audit (fail nếu có lỗ hổng HIGH/CRITICAL)
+        run: |
+          for dir in . $SERVICES; do
+            echo "::group::npm audit $dir"
+            (cd "$dir" && npm audit --omit=dev --audit-level=high)
+            echo "::endgroup::"
+          done
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: ${{ runner.temp }}
+
+      - name: Trivy — báo cáo đầy đủ (HIGH, CRITICAL)
+        run: |
+          mkdir -p trivy-report
+          docker run --rm \
+            -v "${{ runner.temp }}:/scan" -v "$PWD/trivy-report:/out" \
+            -v trivy-cache:/root/.cache \
+            "$TRIVY_IMAGE" image --input /scan/image.tar \
+            --scanners vuln --severity HIGH,CRITICAL \
+            --format table --output /out/image-report.txt --exit-code 0
+          cat trivy-report/image-report.txt
+
+      - name: Trivy — quét secret bị lộ trong source code
+        run: |
+          docker run --rm -v "$PWD:/src" -v trivy-cache:/root/.cache \
+            "$TRIVY_IMAGE" fs /src --scanners secret --skip-dirs /src/node_modules \
+            --exit-code 1
+
+      - name: Trivy — security gate (fail nếu còn CRITICAL đã có bản vá)
+        run: |
+          docker run --rm -v "${{ runner.temp }}:/scan" -v trivy-cache:/root/.cache \
+            "$TRIVY_IMAGE" image --input /scan/image.tar \
+            --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report/
+
+  # ---------------------------------------------------------------------------
+  # STAGE 4 — PUSH IMAGE lên GitHub Container Registry (ghcr.io)
+  # Chỉ chạy khi push lên main (PR chỉ build + test + scan).
+  # ---------------------------------------------------------------------------
+  push:
+    name: "4. Push image"
+    needs: [build, test, scan]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+          path: ${{ runner.temp }}
+
+      - name: Login ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load & push
+        env:
+          TAGS: ${{ needs.build.outputs.tags }}
+        run: |
+          docker load -i "${{ runner.temp }}/image.tar"
+          for t in $TAGS; do
+            echo "Pushing $t"
+            docker push "$t"
+          done
+
+      - name: Summary
+        run: |
+          {
+            echo "### Image đã được đẩy lên registry"
+            echo ""
+            echo '```'
+            echo "${{ needs.build.outputs.tags }}"
+            echo '```'
+            echo "Dùng tag \`${{ needs.build.outputs.sha_tag }}\` khi chạy workflow **Deploy Production**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # STAGE 5 — DEPLOY STAGING lên VM (Continuous Deployment: tự động)
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: "5. Deploy staging"
+    needs: [build, push]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DEPLOY_ENV: staging
+      APP_PORT: ${{ vars.STAGING_PORT || '8080' }}
+      VM_HOST: ${{ vars.VM_HOST }}
+      IMAGE: ${{ needs.build.outputs.image }}:${{ needs.build.outputs.sha_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to VM
+        env:
+          VM_USER: ${{ vars.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_SSH_PORT: ${{ vars.VM_SSH_PORT || '22' }}
+          APP_ENV_FILE: ${{ secrets.APP_ENV_FILE }}
+          KAFKA_CA_PEM: ${{ secrets.KAFKA_CA_PEM }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash deploy/remote-deploy.sh
+
+      - name: Smoke test từ Internet
+        run: bash deploy/smoke-test.sh "http://${VM_HOST}:${APP_PORT}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Đã deploy STAGING"
+            echo "- Image: \`$IMAGE\`"
+            echo "- URL: http://${VM_HOST}:${APP_PORT}"
+            echo ""
+            echo "Kiểm tra xong staging ⇒ vào **Actions ▸ Deploy Production ▸ Run workflow**, nhập tag \`${{ needs.build.outputs.sha_tag }}\`."
+          } >> "$GITHUB_STEP_SUMMARY"

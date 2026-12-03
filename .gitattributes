@@ -1,0 +1,7 @@
+# Script shell và cấu hình CI phải giữ LF, kể cả khi commit từ Windows
+# (CRLF làm bash trên runner/VM báo lỗi "$'\r': command not found").
+*.sh            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+Jenkinsfile     text eol=lf
+Dockerfile      text eol=lf

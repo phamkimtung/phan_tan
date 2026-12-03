@@ -19,6 +19,16 @@ docs
 *.md
 db.txt
 
+# Cấu hình CI/CD & deploy — không cần trong image
+.github
+.gitlab-ci.yml
+Jenkinsfile
+deploy
+loadtest
+docker-compose*.yml
+*.tar
+.env.bak-*
+
 # File tạm của OS
 Thumbs.db
 .DS_Store

@@ -3,6 +3,9 @@
 # Mỗi service giữ đúng major Express của nó (auth/evaluate: 5, registration/sync: 4).
 FROM node:20-alpine
 
+# Vá các gói hệ điều hành đã có bản sửa lỗi bảo mật (giảm lỗi Trivy báo ở stage scan)
+RUN apk upgrade --no-cache
+
 ENV NODE_ENV=production \
     NPM_CONFIG_FUND=false \
     NPM_CONFIG_AUDIT=false
@@ -44,6 +47,11 @@ COPY auth-service ./auth-service
 COPY evaluate-service ./evaluate-service
 COPY registration-service ./registration-service
 COPY sync-service ./sync-service
+
+# Runtime chỉ chạy `node ...` -> gỡ npm/yarn để thu nhỏ bề mặt tấn công
+# (npm đi kèm image gốc thường mang theo nhiều CVE mà Trivy sẽ báo).
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+           /opt/yarn* /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 # Không chạy dưới quyền root
 USER node
