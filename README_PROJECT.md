@@ -101,6 +101,13 @@ Gateway gửi mã sinh viên tới Node qua header `x-user-ma-sv`. Các Node **k
 | `frontend/js/tabSync.js` | Đồng bộ tab + khóa thao tác UI |
 | `db.txt` | DDL Shared DB và Node DB |
 | `seed.js` | Dữ liệu mẫu Shared DB |
+| `docker/Dockerfile` | Multi-service image (non-root `node`, vá gói Alpine, gỡ `npm/yarn`) |
+| `docker-compose.yml` / `docker-compose.test.yml` | Stack Docker dùng cloud và stack test tự chứa cục bộ |
+| `deploy/` | Script & Compose triển khai lên VM (`setup-vm.sh`, `remote-deploy.sh`, `deploy.sh`, `smoke-test.sh`, `docker-compose.deploy.yml`) |
+| `.github/workflows/` | GitHub Actions: `ci-cd.yml` (Staging tự động) và `deploy-production.yml` (Production duyệt tay) |
+| `.gitlab-ci.yml`, `Jenkinsfile` | Pipeline tương đương cho GitLab CI và Jenkins (dùng đối chiếu/so sánh) |
+| `docs/devops/` | Bộ tài liệu DevOps: tổng kết, lý thuyết CI/CD, hướng dẫn triển khai Azure VM, kịch bản demo |
+| `loadtest/` | Kịch bản kiểm thử chịu tải bằng Locust |
 | `.env.example` | Mẫu biến môi trường |
 | `package.json` | Scripts điều phối |
 
@@ -506,3 +513,14 @@ Khi một Node sập, đọc dữ liệu vẫn partial nhưng ghi vào Node đó
 Evaluate sập, đăng ký bị chặn (fail-closed) vì không xác minh được tiên quyết.
 Khi Redis sập, đăng ký vẫn chạy nhưng tải lên Neon tăng và khóa 2 tab có thể
 không hiệu lực (DB vẫn chặn oversell/trùng lớp).
+
+## 11. CI/CD và triển khai lên VM (DevOps)
+
+Dự án triển khai CI/CD bằng **GitHub Actions** → **GitHub Container Registry (`ghcr.io`)** → **Azure VM (Ubuntu + Docker Compose)**:
+
+- **Staging (`:8080`, Continuous Deployment):** tự động chạy qua [`.github/workflows/ci-cd.yml`](./.github/workflows/ci-cd.yml) khi push lên `main` (`Build → Test & Scan song song → Push image → Deploy staging`). Pull Request chỉ chạy `Build + Test + Scan`.
+- **Production (`:80`, Continuous Delivery):** triển khai có kiểm soát qua [`.github/workflows/deploy-production.yml`](./.github/workflows/deploy-production.yml) (bấm **Run workflow**, nhập tag `sha-xxxxxxx` đã qua staging và xác nhận `DEPLOY`), dùng lại đúng image đã build.
+- **Tự động rollback & kiểm tra sau deploy:** `deploy/deploy.sh` chờ đủ 6 container đạt `healthy` và tự rollback về `.previous_image` nếu lỗi; `deploy/smoke-test.sh` kiểm tra `/api/health/live` và `/login.html` từ Internet.
+- **Đối chiếu công cụ:** có kèm [`.gitlab-ci.yml`](./.gitlab-ci.yml) và [`Jenkinsfile`](./Jenkinsfile) tương đương.
+
+Chi tiết cấu hình, lý thuyết và kịch bản demo xem tại [`docs/devops/00-TONG-KET-DEVOPS.md`](./docs/devops/00-TONG-KET-DEVOPS.md).

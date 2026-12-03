@@ -13,6 +13,10 @@ Tài liệu này phản ánh đúng code và dữ liệu đang có trong repo. C
 - [`CHONG_CRASH_CASCADING.md`](./CHONG_CRASH_CASCADING.md) — process crash và sập dây chuyền.
 - [`MON_TIEN_QUYET.md`](./MON_TIEN_QUYET.md) — điều kiện tiên quyết.
 - [`KAFKA_SYNC.md`](./KAFKA_SYNC.md) — Outbox + Kafka + Sync Service.
+- [`DOCKER_TEST.md`](./DOCKER_TEST.md) — stack Docker test cục bộ (không cần cloud).
+- [`DEPLOY_TEST.md`](./DEPLOY_TEST.md) — mở tunnel test nhanh trên Internet.
+- [`loadtest/README.md`](./loadtest/README.md) — kiểm thử chịu tải với Locust.
+- [`docs/devops/00-TONG-KET-DEVOPS.md`](./docs/devops/00-TONG-KET-DEVOPS.md) — tổng kết CI/CD (GitHub Actions, GHCR, Azure VM, so sánh GitLab CI / Jenkins).
 - [`README_PROJECT.md`](./README_PROJECT.md) — hướng dẫn kiến trúc/vận hành chi tiết.
 
 ---
@@ -63,10 +67,10 @@ lucky-wizard/
 │   ├── config/db.js                      # Pool Shared DB + 3 Node DB
 │   ├── config/kafka_client.py            # Client Python phụ trợ (không dùng bởi Node)
 │   ├── controllers/{authController,userController}.js
-│   ├── lib/{guards,nodeClient}.js        # rate limit/admission, timeout + breaker + bulkhead
+│   ├── lib/{guards,nodeClient,sessionToken}.js # rate limit/admission, breaker/bulkhead, token phiên
 │   ├── middlewares/authMiddleware.js
 │   ├── routes/{auth,users}.js
-│   ├── tests/nodeClient.test.js
+│   ├── tests/{nodeClient,sessionToken}.test.js
 │   └── server.js
 │
 ├── registration-service/                 # 3 tiến trình node (3001, 3002, 3003)
@@ -87,13 +91,13 @@ lucky-wizard/
 │
 ├── evaluate-service/                     # Chấm điểm + tiên quyết (3004)
 │   ├── config/db.js
-│   ├── services/{gradeService,prerequisiteService}.js
+│   ├── services/{gradeService,prerequisiteCache,prerequisiteService}.js
 │   ├── tests/prerequisiteService.test.js
 │   └── server.js
 │
 ├── sync-service/                         # Kafka consumer -> Shared DB (3005)
 │   ├── config/{db,env,kafka}.js
-│   ├── migrations/{001_shared_sync,002_dlq}.sql
+│   ├── migrations/{001_shared_sync,002_dlq,003_prereq_read_index}.sql
 │   ├── services/{dlq,registrationProjection,syncConsumer}.js
 │   ├── tests/
 │   ├── migrate.js
@@ -112,8 +116,24 @@ lucky-wizard/
 │   ├── registration.html                 # Bảng lớp mở + cột "Tiên quyết"
 │   ├── schedule.html                     # Thời khóa biểu chỉ đọc
 │   ├── css/style.css
-│   └── js/{login,dashboard,tabSync}.js
+│   └── js/{authClient,login,dashboard,tabSync}.js
 │
+├── docker/                               # Dockerfile runtime & SQL khởi tạo test local
+│   ├── Dockerfile                        # 1 image chạy cả 6 process (non-root user `node`)
+│   └── init-test-db/                     # Schema Postgres cho docker-compose.test.yml
+├── deploy/                               # Triển khai lên VM (staging & production)
+│   ├── docker-compose.deploy.yml         # Compose chạy từ image trên ghcr.io
+│   ├── setup-vm.sh                       # Cài Docker, swap 2 GB, UFW cho VM Ubuntu
+│   ├── remote-deploy.sh                  # Chạy trên CI runner: SSH, đẩy cấu hình & deploy
+│   ├── deploy.sh                         # Chạy trên VM: pull, up, healthcheck, auto-rollback
+│   └── smoke-test.sh                     # Kiểm tra /api/health/live và /login.html từ Internet
+├── .github/workflows/                    # GitHub Actions CI/CD
+│   ├── ci-cd.yml                         # Build -> Test & Scan -> Push ghcr.io -> Deploy Staging
+│   └── deploy-production.yml             # Continuous Delivery: duyệt tay lên Production
+├── docs/
+│   ├── so-do-du-an.drawio                # Sơ đồ kiến trúc dự án
+│   └── devops/                           # Tài liệu CI/CD (tổng kết, lý thuyết, triển khai, demo)
+├── loadtest/                             # Kiểm thử chịu tải bằng Locust
 ├── scripts/                              # Audit / kiểm chứng / sửa dữ liệu
 │   ├── audit-slots.js
 │   ├── audit-concurrency-safety.js
@@ -129,6 +149,10 @@ lucky-wizard/
 │
 ├── backend/server.js                     # Forwarder tương thích: require auth-service
 ├── certs/ca.pem                          # CA Kafka Aiven (không commit)
+├── docker-compose.yml                    # Stack Docker dùng DB/Redis/Kafka cloud
+├── docker-compose.test.yml               # Stack Docker test tự chứa hoàn toàn local
+├── .gitlab-ci.yml                        # Pipeline GitLab CI tương đương (so sánh)
+├── Jenkinsfile                           # Pipeline Jenkins tương đương (so sánh)
 ├── db.txt                                # DDL Shared DB + 3 Node DB
 ├── seed.js                               # Dữ liệu nền Shared DB
 ├── kafka_client.py                       # Demo producer Python
@@ -611,3 +635,25 @@ npm run test:docker:down
 
 Chi tiết nguyên nhân và cách xử lý từng nhóm sự cố nằm trong các tài liệu
 `CHONG_*.md` và `KAFKA_SYNC.md`.
+
+---
+
+## 13. CI/CD & Triển khai lên VM (DevOps)
+
+Dự án đã tích hợp pipeline CI/CD đầy đủ bằng **GitHub Actions**, đẩy Docker image lên
+**GitHub Container Registry (`ghcr.io`)** và triển khai lên **Azure VM (Ubuntu + Docker Compose)**:
+
+- **CI + Continuous Deployment (Staging):** mỗi khi push lên `main`, [`.github/workflows/ci-cd.yml`](./.github/workflows/ci-cd.yml) chạy 5 stage:
+  1. `1. Build` — `npm ci`, kiểm tra cú pháp `node --check`, build Docker image (`docker/Dockerfile`).
+  2. `2. Test` — chạy 66 unit test (`node --test`) + container smoke test (chạy song song với Scan).
+  3. `3. Security Scan` — `npm audit` + Trivy quét CVE trong image và secret trong mã nguồn.
+  4. `4. Push image` — đẩy lên `ghcr.io/phamkimtung/lucky-wizard` với tag bất biến `sha-<commit>` và `latest` (bỏ qua trên Pull Request).
+  5. `5. Deploy staging` — SSH vào Azure VM, chạy `deploy/deploy.sh` lên cổng `8080`, kiểm tra healthcheck 6 container (tự động rollback nếu lỗi) và chạy `deploy/smoke-test.sh`.
+- **Continuous Delivery (Production):** [`.github/workflows/deploy-production.yml`](./.github/workflows/deploy-production.yml) chỉ chạy khi bấm **Run workflow**, nhập tag `sha-xxxxxxx` đã qua staging và gõ `DEPLOY`, deploy đúng image đó lên cổng `80` (*build once, deploy many*).
+- **So sánh 3 công cụ CI/CD:** repo có kèm [`.gitlab-ci.yml`](./.gitlab-ci.yml) và [`Jenkinsfile`](./Jenkinsfile) tương đương.
+
+Xem chi tiết trong bộ tài liệu [`docs/devops/`](./docs/devops/00-TONG-KET-DEVOPS.md):
+- [`00-TONG-KET-DEVOPS.md`](./docs/devops/00-TONG-KET-DEVOPS.md) — tổng kết các hạng mục DevOps đã hoàn thành.
+- [`01-LY-THUYET-CICD.md`](./docs/devops/01-LY-THUYET-CICD.md) — lý thuyết CI/CD, 5 stage và bảng so sánh 3 công cụ.
+- [`02-HUONG-DAN-TRIEN-KHAI.md`](./docs/devops/02-HUONG-DAN-TRIEN-KHAI.md) — hướng dẫn dựng Azure VM và cấu hình GitHub Secrets/Variables.
+- [`03-KICH-BAN-DEMO.md`](./docs/devops/03-KICH-BAN-DEMO.md) — kịch bản demo và câu hỏi vấn đáp.

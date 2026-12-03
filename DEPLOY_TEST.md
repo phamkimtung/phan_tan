@@ -3,6 +3,10 @@
 Mục tiêu: đưa web ra Internet có HTTPS trong vài phút, **không cần VPS/domain**.
 Phù hợp để test nội bộ; không dùng cho production.
 
+> **Triển khai chính thức bằng CI/CD lên Azure VM (GitHub Actions + GHCR + Docker Compose):**
+> xem [`docs/devops/00-TONG-KET-DEVOPS.md`](./docs/devops/00-TONG-KET-DEVOPS.md) và
+> [`docs/devops/02-HUONG-DAN-TRIEN-KHAI.md`](./docs/devops/02-HUONG-DAN-TRIEN-KHAI.md).
+
 ## Kiến trúc khi chạy tunnel
 
 ```
