@@ -41,9 +41,9 @@ CREATE TABLE lop_hoc_phan (
     phong_hoc           VARCHAR(50),
     trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
                         CHECK (trang_thai IN ('MO','DONG','HUY')),
-    version             INT NOT NULL DEFAULT 0,
+    version             BIGINT NOT NULL DEFAULT 0,
     created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at          TIMESTAMP,
+    updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
 );
 
@@ -69,7 +69,9 @@ CREATE TABLE dang_ky_hoc_phan (
                       CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
     han_giu_cho       TIMESTAMP,
     thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    thoi_gian_huy     TIMESTAMP
+    thoi_gian_huy     TIMESTAMP,
+    version           BIGINT NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
 CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
@@ -111,8 +113,49 @@ END; $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_lop_slot_bounds ON lop_hoc_phan;
 CREATE TRIGGER trg_lop_slot_bounds BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION enforce_lop_slot_bounds();
 
+-- ===== Migration 003: derive slot counters + row version =====
+CREATE OR REPLACE FUNCTION derive_lop_slot_counters() RETURNS TRIGGER AS $$
+BEGIN
+    NEW.si_so_con_lai := NEW.si_so_toi_da - NEW.si_so_da_dang_ky;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_a_derive_slots ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_a_derive_slots BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION derive_lop_slot_counters();
+
+CREATE OR REPLACE FUNCTION bump_row_version() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.version IS NOT DISTINCT FROM OLD.version THEN
+        NEW.version := OLD.version + 1;
+    END IF;
+    NEW.updated_at := CURRENT_TIMESTAMP;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_row_version ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_row_version BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_dk_row_version ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_row_version BEFORE UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+-- ===== Migration 004: hold expiry safety net =====
+CREATE OR REPLACE FUNCTION set_pending_hold_expiry() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.trang_thai = 'PENDING' AND NEW.han_giu_cho IS NULL THEN
+        NEW.han_giu_cho := COALESCE(NEW.thoi_gian_dang_ky, CURRENT_TIMESTAMP)
+            + INTERVAL '5 minutes';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_dk_set_hold_expiry ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_set_hold_expiry BEFORE INSERT OR UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION set_pending_hold_expiry();
+
 CREATE INDEX IF NOT EXISTS idx_dk_sv_active ON dang_ky_hoc_phan (ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
 CREATE INDEX IF NOT EXISTS idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_sv_pending_het_han ON dang_ky_hoc_phan(ma_sv, han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_lop_active ON dang_ky_hoc_phan (ma_lop, ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
+CREATE INDEX IF NOT EXISTS idx_dk_pending ON dang_ky_hoc_phan (ma_lop) WHERE trang_thai = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';
 
@@ -175,9 +218,9 @@ CREATE TABLE lop_hoc_phan (
     phong_hoc           VARCHAR(50),
     trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
                         CHECK (trang_thai IN ('MO','DONG','HUY')),
-    version             INT NOT NULL DEFAULT 0,
+    version             BIGINT NOT NULL DEFAULT 0,
     created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at          TIMESTAMP,
+    updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
 );
 
@@ -203,7 +246,9 @@ CREATE TABLE dang_ky_hoc_phan (
                       CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
     han_giu_cho       TIMESTAMP,
     thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    thoi_gian_huy     TIMESTAMP
+    thoi_gian_huy     TIMESTAMP,
+    version           BIGINT NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
 CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
@@ -236,14 +281,55 @@ BEGIN
 END; $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_lop_slot_bounds ON lop_hoc_phan;
 CREATE TRIGGER trg_lop_slot_bounds BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION enforce_lop_slot_bounds();
+-- ===== Migration 003: derive slot counters + row version =====
+CREATE OR REPLACE FUNCTION derive_lop_slot_counters() RETURNS TRIGGER AS $$
+BEGIN
+    NEW.si_so_con_lai := NEW.si_so_toi_da - NEW.si_so_da_dang_ky;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_a_derive_slots ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_a_derive_slots BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION derive_lop_slot_counters();
+
+CREATE OR REPLACE FUNCTION bump_row_version() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.version IS NOT DISTINCT FROM OLD.version THEN
+        NEW.version := OLD.version + 1;
+    END IF;
+    NEW.updated_at := CURRENT_TIMESTAMP;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_row_version ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_row_version BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_dk_row_version ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_row_version BEFORE UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+-- ===== Migration 004: hold expiry safety net =====
+CREATE OR REPLACE FUNCTION set_pending_hold_expiry() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.trang_thai = 'PENDING' AND NEW.han_giu_cho IS NULL THEN
+        NEW.han_giu_cho := COALESCE(NEW.thoi_gian_dang_ky, CURRENT_TIMESTAMP)
+            + INTERVAL '5 minutes';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_dk_set_hold_expiry ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_set_hold_expiry BEFORE INSERT OR UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION set_pending_hold_expiry();
+
 CREATE INDEX IF NOT EXISTS idx_dk_sv_active ON dang_ky_hoc_phan (ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
 CREATE INDEX IF NOT EXISTS idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_sv_pending_het_han ON dang_ky_hoc_phan(ma_sv, han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_lop_active ON dang_ky_hoc_phan (ma_lop, ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
+CREATE INDEX IF NOT EXISTS idx_dk_pending ON dang_ky_hoc_phan (ma_lop) WHERE trang_thai = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';
 
 INSERT INTO giang_vien VALUES ('GV_KT_001', 'TS. Le Van Cuong', 'cuong@kt.edu.vn', 'TS', 'KT', 'ACTIVE') ON CONFLICT DO NOTHING;
 INSERT INTO mon_hoc VALUES ('KT101', 'Kinh te vi mo', 3, 'BAT_BUOC', 'KT', NULL, 'ACTIVE') ON CONFLICT DO NOTHING;
-INSERT INTO lop_hoc_phan VALUES ('LHP_KT_01', 'KT101', 'KT', 'GV_KT_001', 'HK1', '2026-2027', 40, 0, 40, 'B201', 'MO', 0, CURRENT_TIMESTAMP, NULL) ON CONFLICT DO NOTHING;
+INSERT INTO lop_hoc_phan VALUES ('LHP_KT_01', 'KT101', 'KT', 'GV_KT_001', 'HK1', '2026-2027', 40, 0, 40, 'B201', 'MO', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING;
 INSERT INTO lich_hoc (ma_lop, thu, tiet_bat_dau, tiet_ket_thuc, phong_hoc) VALUES ('LHP_KT_01', 4, 1, 3, 'B201') ON CONFLICT DO NOTHING;
 
 -- ==================== NODE CK ====================
@@ -284,9 +370,9 @@ CREATE TABLE lop_hoc_phan (
     phong_hoc           VARCHAR(50),
     trang_thai          VARCHAR(20) NOT NULL DEFAULT 'MO'
                         CHECK (trang_thai IN ('MO','DONG','HUY')),
-    version             INT NOT NULL DEFAULT 0,
+    version             BIGINT NOT NULL DEFAULT 0,
     created_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at          TIMESTAMP,
+    updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_slot CHECK (si_so_da_dang_ky + si_so_con_lai = si_so_toi_da)
 );
 
@@ -312,7 +398,9 @@ CREATE TABLE dang_ky_hoc_phan (
                       CHECK (trang_thai IN ('PENDING','CONFIRMED','CANCELLED')),
     han_giu_cho       TIMESTAMP,
     thoi_gian_dang_ky TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    thoi_gian_huy     TIMESTAMP
+    thoi_gian_huy     TIMESTAMP,
+    version           BIGINT NOT NULL DEFAULT 0,
+    updated_at        TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_dk_lop ON dang_ky_hoc_phan(ma_lop);
 CREATE INDEX idx_dk_sv ON dang_ky_hoc_phan(ma_sv);
@@ -345,12 +433,53 @@ BEGIN
 END; $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_lop_slot_bounds ON lop_hoc_phan;
 CREATE TRIGGER trg_lop_slot_bounds BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION enforce_lop_slot_bounds();
+-- ===== Migration 003: derive slot counters + row version =====
+CREATE OR REPLACE FUNCTION derive_lop_slot_counters() RETURNS TRIGGER AS $$
+BEGIN
+    NEW.si_so_con_lai := NEW.si_so_toi_da - NEW.si_so_da_dang_ky;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_a_derive_slots ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_a_derive_slots BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION derive_lop_slot_counters();
+
+CREATE OR REPLACE FUNCTION bump_row_version() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.version IS NOT DISTINCT FROM OLD.version THEN
+        NEW.version := OLD.version + 1;
+    END IF;
+    NEW.updated_at := CURRENT_TIMESTAMP;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_lop_row_version ON lop_hoc_phan;
+CREATE TRIGGER trg_lop_row_version BEFORE UPDATE ON lop_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+DROP TRIGGER IF EXISTS trg_dk_row_version ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_row_version BEFORE UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION bump_row_version();
+
+-- ===== Migration 004: hold expiry safety net =====
+CREATE OR REPLACE FUNCTION set_pending_hold_expiry() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.trang_thai = 'PENDING' AND NEW.han_giu_cho IS NULL THEN
+        NEW.han_giu_cho := COALESCE(NEW.thoi_gian_dang_ky, CURRENT_TIMESTAMP)
+            + INTERVAL '5 minutes';
+    END IF;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_dk_set_hold_expiry ON dang_ky_hoc_phan;
+CREATE TRIGGER trg_dk_set_hold_expiry BEFORE INSERT OR UPDATE ON dang_ky_hoc_phan FOR EACH ROW EXECUTE FUNCTION set_pending_hold_expiry();
+
 CREATE INDEX IF NOT EXISTS idx_dk_sv_active ON dang_ky_hoc_phan (ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
 CREATE INDEX IF NOT EXISTS idx_dk_pending_het_han ON dang_ky_hoc_phan(han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_sv_pending_het_han ON dang_ky_hoc_phan(ma_sv, han_giu_cho) WHERE trang_thai = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_dk_lop_active ON dang_ky_hoc_phan (ma_lop, ma_sv) WHERE trang_thai IN ('PENDING','CONFIRMED');
+CREATE INDEX IF NOT EXISTS idx_dk_pending ON dang_ky_hoc_phan (ma_lop) WHERE trang_thai = 'PENDING';
 CREATE INDEX IF NOT EXISTS idx_outbox_aggregate ON outbox_event(aggregate_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_outbox_sent_at ON outbox_event(sent_at) WHERE trang_thai = 'SENT';
 
 INSERT INTO giang_vien VALUES ('GV_CK_001', 'PGS. Pham Van Dung', 'dung@ck.edu.vn', 'PGS', 'CK', 'ACTIVE') ON CONFLICT DO NOTHING;
 INSERT INTO mon_hoc VALUES ('CK101', 'Co hoc ly thuyet', 3, 'BAT_BUOC', 'CK', NULL, 'ACTIVE') ON CONFLICT DO NOTHING;
-INSERT INTO lop_hoc_phan VALUES ('LHP_CK_01', 'CK101', 'CK', 'GV_CK_001', 'HK1', '2026-2027', 30, 0, 30, 'C301', 'MO', 0, CURRENT_TIMESTAMP, NULL) ON CONFLICT DO NOTHING;
+INSERT INTO lop_hoc_phan VALUES ('LHP_CK_01', 'CK101', 'CK', 'GV_CK_001', 'HK1', '2026-2027', 30, 0, 30, 'C301', 'MO', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) ON CONFLICT DO NOTHING;
 INSERT INTO lich_hoc (ma_lop, thu, tiet_bat_dau, tiet_ket_thuc, phong_hoc) VALUES ('LHP_CK_01', 5, 7, 9, 'C301') ON CONFLICT DO NOTHING;

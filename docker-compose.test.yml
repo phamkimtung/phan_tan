@@ -92,6 +92,24 @@ services:
       retries: 15
       start_period: 20s
 
+  # Tạo sẵn topic + DLQ trước khi service khởi động.
+  # Tránh race "This server does not host this topic-partition" khi consumer
+  # subscribe lúc topic chưa tồn tại (auto-create của Kafka chạy bất đồng bộ).
+  kafka-init:
+    <<: *app
+    container_name: lw-test-kafka-init
+    command: ["node", "sync-service/create-topics.js"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9092"
+      KAFKA_SSL: "false"
+      KAFKA_SASL_MECHANISM: "none"
+      KAFKA_TOPIC_PARTITIONS: "3"
+      KAFKA_TOPIC_REPLICATION_FACTOR: "1"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+
   # ==================== APPLICATION SERVICES ====================
 
   auth:
@@ -203,6 +221,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/health"]
       interval: 5s
@@ -235,6 +255,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/health"]
       interval: 5s
@@ -267,6 +289,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3003/health"]
       interval: 5s
@@ -297,6 +321,8 @@ services:
         condition: service_healthy
       kafka:
         condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3005/health/live"]
       interval: 5s

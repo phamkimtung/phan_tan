@@ -311,6 +311,36 @@ Các script chính:
 | `npm run verify:crash` | Kiểm chứng process crash |
 | `npm run test:auth` / `test:evaluate` / `test:reg` / `test:runtime` / `test:sync` | Unit test |
 
+### 7.1. Chạy bằng Docker
+
+Hai stack tách biệt:
+
+| Stack | File compose | Hạ tầng | Cổng Gateway |
+|---|---|---|---|
+| Chính | `docker-compose.yml` | Cloud trong `.env` (Neon/Upstash/Aiven) | `3000` |
+| Test | `docker-compose.test.yml` | Postgres/Redis/Kafka local | `13000` |
+
+```powershell
+# Stack chính (đọc .env thật)
+docker compose up -d --build
+docker compose ps
+docker compose logs -f auth
+docker compose down
+
+# Stack test tự chứa
+docker compose -f docker-compose.test.yml up --build -d
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-integration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-node-crash.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-distributed.ps1
+docker compose -f docker-compose.test.yml down -v
+```
+
+Image dùng chung `docker/Dockerfile` (một image, 6 process). `docker-compose.test.yml`
+có thêm `kafka-init` tạo sẵn topic + DLQ trước khi start Node/Sync, tránh race
+`This server does not host this topic-partition`. Kết quả kiểm chứng trên stack
+sạch: **13/13** test tích hợp, **18/18** test sập node, **42/42** test chứng
+minh tính phân tán. Chi tiết: [DOCKER_TEST.md](DOCKER_TEST.md).
+
 ## 8. Luồng đăng ký học phần
 
 1. Giao diện tải danh sách lớp mở, lớp đã đăng ký và trạng thái tiên quyết qua

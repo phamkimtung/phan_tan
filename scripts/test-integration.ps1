@@ -107,8 +107,16 @@ Write-Header "1. HEALTH CHECKS"
 Test-Endpoint "Gateway liveness" -Url "$BASE/api/health/live" -ExpectedContains "ok"
 Test-Endpoint "Gateway full health" -Url "$BASE/api/health" -ExpectedContains "service"
 
-# Check individual services
-Test-Endpoint "Evaluate liveness" -Url "http://localhost:3004/health/live" -ExpectedContains "evaluate" 2>$null
+# Evaluate không publish cổng 3004 ra host -> kiểm tra qua docker exec
+$total++
+$evalLive = docker exec lw-test-evaluate wget -qO- http://127.0.0.1:3004/health/live 2>$null
+if ($LASTEXITCODE -eq 0 -and (($evalLive -join "`n") -match "evaluate")) {
+    Write-Host "  PASS Evaluate liveness : (docker exec) status=200" -ForegroundColor Green
+    $pass++
+} else {
+    Write-Host "  FAIL Evaluate liveness : docker exec wget that bai (exit=$LASTEXITCODE)" -ForegroundColor Red
+    $fail++
+}
 # Node healthchecks thông qua gateway health
 $healthBody = Test-Endpoint "Gateway health detail" -Url "$BASE/api/health" -ReturnBody
 if ($healthBody) {
