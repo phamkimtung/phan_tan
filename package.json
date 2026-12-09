@@ -49,6 +49,11 @@
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
     "docker:logs": "docker compose logs -f",
+    "ha:up": "docker compose -f docker-compose.ha.yml up --build -d",
+    "ha:down": "docker compose -f docker-compose.ha.yml down",
+    "ha:ps": "docker compose -f docker-compose.ha.yml ps",
+    "ha:autoscale": "node scripts/autoscaler.js",
+    "test:ha": "node scripts/test-ha-failover.js",
     "test:docker:up": "docker compose -f docker-compose.test.yml up --build -d",
     "test:docker:down": "docker compose -f docker-compose.test.yml down -v",
     "test:docker:integration": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-integration.ps1",
@@ -60,6 +65,7 @@
     "loadtest:reset": "node --no-warnings loadtest/reset-users.js",
     "loadtest:cleanup": "node --no-warnings loadtest/reset-users.js --purge",
     "loadtest:ui": "python -m locust -f loadtest/locustfile.py --host http://localhost:3000",
+    "loadtest:both": "cross-env LOADTEST_MODE=both LOADTEST_RACE_WARMUP=15 python -m locust -f loadtest/locustfile.py --host http://localhost:3000 --class-picker",
     "loadtest:race": "cross-env LOADTEST_MODE=race LOADTEST_RACE_WARMUP=15 python -m locust -f loadtest/locustfile.py --host http://localhost:3000 --headless -u 50 -r 10 -t 60s"
   },
   "keywords": [

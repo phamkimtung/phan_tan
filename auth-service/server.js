@@ -1,7 +1,10 @@
 // auth-service/server.js — Auth Service & API Gateway & Aggregator
+const os = require('os');
 const path = require('path');
 const dotenv = require('dotenv');
 dotenv.config({ path: path.join(__dirname, '../.env') });
+
+const INSTANCE_ID = process.env.INSTANCE_ID || os.hostname();
 
 if (!process.env.SESSION_SECRET) {
     process.env.SESSION_SECRET = 'phan_tan_default_session_secret_2026';
@@ -38,13 +41,43 @@ const userRoutes = require('./routes/users');
 const app = express();
 
 // ==================== MIDDLEWARES ====================
+// Bộ đếm tải nhẹ trong RAM (inflight + RPS 10 giây gần nhất) để autoscaler theo dõi
+let activeInflight = 0;
+const recentReqTimestamps = [];
+function getRps10s() {
+    const cutoff = Date.now() - 10_000;
+    while (recentReqTimestamps.length > 0 && recentReqTimestamps[0] < cutoff) {
+        recentReqTimestamps.shift();
+    }
+    return Number((recentReqTimestamps.length / 10).toFixed(1));
+}
+
+// Gắn định danh instance vào mọi response để quan sát Load Balancing / Failover
+app.use((req, res, next) => {
+    res.setHeader('X-Instance-Id', INSTANCE_ID);
+    const isHealthProbe = req.path === '/api/health/live' || req.path === '/api/health';
+    if (!isHealthProbe) {
+        activeInflight++;
+        recentReqTimestamps.push(Date.now());
+        let decremented = false;
+        const done = () => {
+            if (!decremented) {
+                decremented = true;
+                activeInflight = Math.max(0, activeInflight - 1);
+            }
+        };
+        res.on('finish', done);
+        res.on('close', done);
+    }
+    next();
+});
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use('/api', (req, res, next) => {
     const startedAt = Date.now();
     res.on('finish', () => {
         console.info(
-            `[auth-service] ${new Date().toISOString()} ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`
+            `[auth-service:${INSTANCE_ID}] ${new Date().toISOString()} ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - startedAt}ms`
         );
     });
     next();
@@ -1134,7 +1167,14 @@ app.post('/api/registration/cancel', requireAuth, writeRateLimit, admission, stu
 // Liveness: chỉ kiểm tra chính Gateway, không phụ thuộc Node/DB. Dùng cho
 // load balancer để không "giết" Gateway chỉ vì một node khoa đang sập.
 app.get('/api/health/live', (req, res) => {
-    res.json({ ok: true, service: 'auth-service', uptime: process.uptime() });
+    res.json({
+        ok: true,
+        service: 'auth-service',
+        instance: INSTANCE_ID,
+        inflight: activeInflight,
+        rps10s: getRps10s(),
+        uptime: process.uptime(),
+    });
 });
 
 app.get('/api/health', async (req, res) => {

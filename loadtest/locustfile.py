@@ -57,9 +57,9 @@ RACE_WARMUP_SECONDS = max(0.0, float(os.getenv("LOADTEST_RACE_WARMUP", "0")))
 REGISTER_NAME = "POST /api/registration/register"
 LOGIN_NAME = "POST /api/auth/login"
 
-if MODE not in ("browse", "race"):
+if MODE not in ("browse", "race", "both"):
     raise SystemExit(
-        f"LOADTEST_MODE={MODE!r} không hợp lệ. Chỉ dùng 'browse' hoặc 'race'."
+        f"LOADTEST_MODE={MODE!r} không hợp lệ. Chỉ dùng 'browse', 'race' hoặc 'both'."
     )
 
 
@@ -138,7 +138,8 @@ class AccountPool:
             return account
 
 
-POOL = AccountPool(ACCOUNTS, unique=(MODE == "race"))
+BROWSE_POOL = AccountPool(ACCOUNTS, unique=False)
+RACE_POOL = AccountPool(ACCOUNTS, unique=True)
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +192,9 @@ def _on_request(
     exception: Any,
     **_: Any,
 ) -> None:
-    if MODE != "race" or name != REGISTER_NAME:
+    if MODE not in ("race", "both") or not (
+        name == REGISTER_NAME or name.startswith("POST /register -> ")
+    ):
         return
     if response is None:
         RACE_COUNTS["EXCEPTION"] += 1
@@ -214,7 +217,7 @@ def _on_test_start(environment: Any, **_: Any) -> None:
     print(f" Mode        : {MODE}")
     print(f" Host        : {environment.host or DEFAULT_HOST}")
     print(f" Tài khoản   : {len(ACCOUNTS)}")
-    if MODE == "race":
+    if MODE in ("race", "both"):
         print(f" Lớp tranh   : {TARGET_CLASS}")
         print(f" Warm-up     : {RACE_WARMUP_SECONDS:.1f}s trước khi đồng loạt đăng ký")
         print(f" Giữ VU      : {RACE_HOLD_SECONDS:.0f}s sau khi đăng ký")
@@ -228,7 +231,9 @@ def _on_test_start(environment: Any, **_: Any) -> None:
 
 @events.test_stop.add_listener
 def _on_test_stop(environment: Any, **_: Any) -> None:
-    if MODE != "race":
+    if MODE not in ("race", "both"):
+        return
+    if MODE == "both" and not RACE_COUNTS:
         return
 
     print("")
@@ -269,9 +274,10 @@ def _on_test_stop(environment: Any, **_: Any) -> None:
 class StudentBase(HttpUser):
     abstract = True
     host = DEFAULT_HOST
+    account_pool: AccountPool = BROWSE_POOL
 
     def on_start(self) -> None:
-        account = POOL.take()
+        account = self.account_pool.take()
         if account is None:
             log.error(
                 "Đã hết tài khoản load-test cho VU mới. "
@@ -420,6 +426,12 @@ class RaceTasks:
             except Exception:
                 code = None
 
+            # Tách tên dòng theo kết quả (200 vs 409) để thấy rõ số lượng ngay trên Web UI
+            if getattr(response, "request_meta", None) is not None:
+                response.request_meta["name"] = (
+                    f"POST /register -> {_classify_register(response)}"
+                )
+
             if status == 200:
                 response.success()
             elif status == 409 and code == "CLASS_FULL":
@@ -435,13 +447,53 @@ class RaceTasks:
                 response.failure(f"{status} {code or ''}: {response.text[:160]}")
 
 
+class LoginBurstTasks:
+    """Gọi POST /api/auth/login liên tục để tạo tải CPU thật (bcrypt) cho auth-service,
+    dùng để demo Auto-Scaling (1 replica quá tải -> tự scale ra 3 replica)."""
+
+    wait_time = between(0.1, 0.3)
+
+    @task
+    def login_burst(self) -> None:
+        with self.client.post(
+            "/api/auth/login",
+            json={"username": self.username, "password": self.account["password"]},
+            name="POST /api/auth/login (burst)",
+            catch_response=True,
+        ) as response:
+            if response.status_code == 200:
+                response.success()
+            else:
+                response.failure(f"login {response.status_code}: {response.text[:160]}")
+
+
 if MODE == "race":
     class StudentUser(RaceTasks, StudentBase):
+        account_pool = RACE_POOL
         # Mixin thường (không phải User) không được Locust tự quét @task,
         # nên khai báo danh sách task tường minh ở lớp cụ thể.
         tasks = {RaceTasks.register_once: 1}
+elif MODE == "both":
+    class BrowseStudent(BrowseTasks, StudentBase):
+        account_pool = BROWSE_POOL
+        tasks = {
+            BrowseTasks.list_classes: 5,
+            BrowseTasks.my_classes: 3,
+            BrowseTasks.prerequisites: 2,
+            BrowseTasks.courses: 1,
+            BrowseTasks.me: 1,
+        }
+
+    class RaceStudent(RaceTasks, StudentBase):
+        account_pool = RACE_POOL
+        tasks = {RaceTasks.register_once: 1}
+
+    class LoginBurstStudent(LoginBurstTasks, StudentBase):
+        account_pool = BROWSE_POOL
+        tasks = {LoginBurstTasks.login_burst: 1}
 else:
     class StudentUser(BrowseTasks, StudentBase):
+        account_pool = BROWSE_POOL
         tasks = {
             BrowseTasks.list_classes: 5,
             BrowseTasks.my_classes: 3,
